@@ -78,4 +78,4 @@ Ultron stores API keys and persistent user data under `%APPDATA%\Ultron`. Local 
 
 ## License
 
-Add your preferred license here before public distribution.
+MIT Licence.
