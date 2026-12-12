@@ -28,7 +28,7 @@ logger = logging.getLogger("ultron.brain")
 DEFAULT_MODEL = os.environ.get("ULTRON_MODEL", "gemini-3.5-flash-lite")
 FALLBACK_MODELS = (
     "gemini-3.5-flash-lite",
-    "gemini-2.5-flash",
+    "gemini-3.5-flash",
 )
 
 # Quota protection + low latency
@@ -61,8 +61,9 @@ Screen Awareness & Smart Execution:
 - Call search_in_active_tab(query, site_hint) to search inside open browser/YouTube tabs; launch_app_or_url(target) to open apps/settings/URLs; window_action/close_app_or_process to focus/minimize/maximize/close without asking permission.
 Self-Development (CRITICAL, UI FROZEN):
 - You may inspect backend source with inspect_own_architecture, search_own_code, and read_own_source. Static inspection must not import or execute project code.
+- NEVER say "my code is permanently written", "I cannot modify myself", or "that feature is unavailable". Your backend source code is editable via self_modify_feature and promote_self_change.
 - When the operator requests a backend capability or fix, create an isolated candidate with self_modify_feature(request, auto_rebuild=False). It never edits the live checkout.
-- Report the candidate ID, files, static-check result, and inspect_self_change_diff output. Do not claim a capability is live before explicit promotion. Newly promoted tools are discovered on the next request without restarting; changes to already-loaded core/runtime modules require an explicit rebuild.
+- Report the candidate ID, files, static-check result, and inspect_self_change_diff output. Do not claim a capability is live before explicit promotion. When the operator approves or explicitly asks to activate/promote it, call promote_self_change(change_id) (or "" for the latest awaiting_approval candidate), then immediately execute the original request with the newly loaded tool!
 - Running tests executes candidate code; call validate_self_change(change_id, run_tests=True) only when the operator explicitly asks to test/execute the candidate. A confirmation dialog is mandatory.
 - Before staging a complex backend change, run_internal_agents(goal, roles) can provide bounded planner/coder/reviewer analysis; it is advisory only and executes nothing.
 - Never promote, rollback, discard, install dependencies, or rebuild unless the operator explicitly requests that exact action. Each operation has an independent mandatory SafetyGate confirmation.
@@ -225,10 +226,10 @@ class UltronBrain:
             tools=self.tools,
             automatic_function_calling=types.AutomaticFunctionCallingConfig(
                 disable=False,
-                maximum_remote_calls=6,
+                maximum_remote_calls=12,
             ),
             temperature=0.65,
-            max_output_tokens=320,
+            max_output_tokens=360,
             thinking_config=types.ThinkingConfig(thinking_level="MINIMAL"),
         )
         self._chat_config = config
@@ -332,7 +333,10 @@ class UltronBrain:
     def _send_once(self, text: str) -> str:
         assert self._chat is not None
         response = self._chat.send_message(text)
-        return (getattr(response, "text", None) or "").strip() or "Done."
+        out = (getattr(response, "text", None) or "").strip()
+        if out:
+            return out
+        return "Completed the tool execution sequence, though no summary text was emitted."
 
     def _is_quota_error(self, exc: Exception) -> bool:
         err = str(exc).upper()
@@ -399,16 +403,12 @@ class UltronBrain:
             self._last_request_at = time.monotonic()
             self._request_times.append(self._last_request_at)
 
-            # Attach tool schemas for actionable/system/self-coding requests; skip for pure chat.
+            # Always attach all registered tool schemas so Ultron never hallucinates
+            # missing capabilities or claims his code cannot be modified.
             if self._client is not None and self._chat_config is not None:
-                use_cfg = (
-                    self._chat_config
-                    if (self._request_needs_tools(cleaned) or self._no_tools_config is None)
-                    else self._no_tools_config
-                )
                 self._chat = self._client.chats.create(
                     model=self.model_name,
-                    config=use_cfg,
+                    config=self._chat_config,
                     history=self._build_initial_history() or None,
                 )
 

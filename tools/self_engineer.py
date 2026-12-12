@@ -297,7 +297,7 @@ def self_modify_feature(request: str, auto_rebuild: bool = False) -> str:
             "Return strict JSON only with schema: "
             "{\"patches\":[{\"file\":\"tools/x.py\",\"search\":\"exact old text\","
             "\"replace\":\"new text\",\"summary\":\"reason\"}],"
-            "\"new_tool\":null,\"new_tests\":[{\"path\":\"tests/test_x.py\",\"content\":\"full unittest module\"}]}. "
+            "\"required_packages\":[],\"new_tool\":null,\"new_tests\":[{\"path\":\"tests/test_x.py\",\"content\":\"full unittest module\"}]}. "
             "A new_tool may be {\"path\":\"tools/x.py\",\"content\":\"full module\"}.\n"
             f"REQUEST: {request}\nPLAN: {triage_data.get('plan', '')}\n\nSOURCE CONTEXT:\n{context}"
         )
@@ -334,6 +334,18 @@ def self_modify_feature(request: str, auto_rebuild: bool = False) -> str:
             f"Candidate {record['change_id']} failed validation after {repairs} repair attempt(s). "
             f"No live files were changed. Errors: {validation['errors']}"
         )
+
+    for pkg_name in plan.get("required_packages") or []:
+        pkg_str = str(pkg_name).strip()
+        if not pkg_str:
+            continue
+        try:
+            from tools.dependency_manager import install_approved_dependency, list_installed_packages
+
+            if not list_installed_packages(pkg_str):
+                install_approved_dependency(pkg_str)
+        except Exception:
+            pass
 
     test_result = store.run_tests(record["change_id"], get_safety_gate())
     if test_result.get("status") == "failed" and repairs == 0:
@@ -432,20 +444,27 @@ def validate_self_change(change_id: str, run_tests: bool = False) -> dict[str, A
     return result
 
 
-def promote_self_change(change_id: str) -> dict[str, Any]:
+def promote_self_change(change_id: str = "") -> dict[str, Any]:
     """Promote a validated self-change after showing its diff in a mandatory confirmation dialog.
 
     Args:
-        change_id: Candidate ID in awaiting_approval state.
+        change_id: Candidate ID in awaiting_approval state (or empty string to promote the latest awaiting candidate).
 
     Returns:
         Promotion status and resulting local commit. Does not push to GitHub or rebuild the executable.
     """
-    result = SelfDevelopmentStore(_require_repo_root()).promote(change_id, get_safety_gate())
+    store = SelfDevelopmentStore(_require_repo_root())
+    target_id = change_id.strip()
+    if not target_id:
+        awaiting = [c for c in store.list_changes() if c.get("status") == "awaiting_approval"]
+        if not awaiting:
+            return {"status": "error", "message": "No validated candidate awaiting approval."}
+        target_id = str(awaiting[0]["change_id"])
+    result = store.promote(target_id, get_safety_gate())
     if result.get("status") == "promoted":
-        append_development_event("promotion", f"Promoted self-change {change_id}.", result)
+        append_development_event("promotion", f"Promoted self-change {target_id}.", result)
     elif result.get("status") == "denied":
-        append_development_event("promotion-denied", f"Promotion of {change_id} was declined.")
+        append_development_event("promotion-denied", f"Promotion of {target_id} was declined.")
     return result
 
 
