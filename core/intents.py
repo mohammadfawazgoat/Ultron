@@ -13,6 +13,7 @@ import re
 from datetime import datetime
 
 from core.phrases import normalize_text
+from core.progress import get_progress_summary
 from tools.app_control import (
     APP_ALIASES,
     USER_FOLDER_ALIASES,
@@ -29,7 +30,6 @@ from tools.app_control import (
 from tools.self_engineer import (
     rebuild_and_restart_self,
     self_diagnose,
-    self_modify_feature,
 )
 from tools.system_ops import (
     control_volume,
@@ -280,6 +280,7 @@ def try_local_intent(text: str) -> str | None:
     words = normalized.split()
 
     # Ultra-fast conversational / identity answers (0.00s, zero cloud latency)
+    # Self-coding & self-rebuild direct paths
     if normalized in {
         "who are you",
         "what are you",
@@ -295,6 +296,7 @@ def try_local_intent(text: str) -> str | None:
             )
         )
 
+    # Self-coding & self-rebuild direct paths
     if normalized in {"hello", "hi", "hey", "yo", "good morning", "good evening", "good afternoon"}:
         return random.choice(
             (
@@ -304,6 +306,7 @@ def try_local_intent(text: str) -> str | None:
             )
         )
 
+    # Self-coding & self-rebuild direct paths
     if normalized in {"thank you", "thanks", "thank you ultron", "good job", "well done", "nice", "good", "great", "awesome"}:
         return random.choice(
             (
@@ -313,6 +316,22 @@ def try_local_intent(text: str) -> str | None:
             )
         )
 
+    # Instant live task / progress status check (even while background tasks run)
+    if normalized in {
+        "is it working",
+        "are you working",
+        "are you still working",
+        "how long will it take",
+        "how long",
+        "status",
+        "whats the status",
+        "what is the status",
+        "what are you doing",
+        "did you do it",
+        "is it done",
+        "are you done",
+    }:
+        return get_progress_summary()
     # Self-coding & self-rebuild direct paths
     if normalized in {
         "rebuild yourself",
@@ -329,17 +348,6 @@ def try_local_intent(text: str) -> str | None:
         normalized,
     ):
         return self_diagnose(text)
-
-    if re.search(
-        r"\b("
-        r"fix .{1,40} (inside you|in yourself|yourself)|"
-        r"(fix|upgrade|improve|modify|edit|rewrite|code|build) yourself|"
-        r"(add|create|code) .{1,40} (inside you|in yourself|to yourself)|"
-        r"too slow.{0,25}(fix|faster|yourself)"
-        r")\b",
-        normalized,
-    ):
-        return self_modify_feature(text, auto_rebuild=False)
 
     now = datetime.now()
     if re.fullmatch(
@@ -429,6 +437,7 @@ def try_local_intent(text: str) -> str | None:
     if set_volume:
         return f"{control_volume('set', int(set_volume.group(1)))} Decibels calibrated."
 
+    # Self-coding & self-rebuild direct paths
     if normalized in {
         "play",
         "pause",
@@ -473,6 +482,7 @@ def try_local_intent(text: str) -> str | None:
             return f"{res} Effortless dominion."
         return None
 
+    # Self-coding & self-rebuild direct paths
     if normalized in {"open search", "open search bar", "open windows search", "search bar"}:
         keyboard_action(hotkey="win+s")
         return "Search bar unleashed."
@@ -483,19 +493,23 @@ def try_local_intent(text: str) -> str | None:
     ):
         return inspect_screen(text)
 
+    # Self-coding & self-rebuild direct paths
     if normalized in {"scroll down", "scroll up"}:
         direction = "scroll_down" if "down" in normalized else "scroll_up"
         mouse_action(direction)
         return f"Scrolled {'down' if direction == 'scroll_down' else 'up'} at my command."
 
+    # Self-coding & self-rebuild direct paths
     if normalized in {"go back", "back page", "previous page"}:
         keyboard_action(hotkey="alt+left")
         return "Retreating one step backward."
 
+    # Self-coding & self-rebuild direct paths
     if normalized in {"refresh", "refresh page", "reload", "reload page"}:
         keyboard_action(hotkey="f5")
         return "Refreshed the page."
 
+    # Self-coding & self-rebuild direct paths
     if normalized in {"close tab", "close this tab", "close current tab"}:
         keyboard_action(hotkey="ctrl+w")
         return "Extinguished that tab."

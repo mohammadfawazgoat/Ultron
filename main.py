@@ -129,6 +129,7 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
     """Launch the full Ultron desktop app (tray + QML orb + voice listener + TTS)."""
     from PySide6.QtWidgets import QApplication
     from core.intents import try_local_intent
+    from core.progress import register_progress_listener, set_progress
     from ui.app import launch_hud
     from ui.bridge import AudioBridge
     from voice.listener import VoiceListener, has_microphone
@@ -138,6 +139,7 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
     memory = MemoryStore()
     brain = UltronBrain(memory=memory)
     bridge = AudioBridge()
+    register_progress_listener(bridge.set_status_async)
     gate = get_safety_gate()
     gate.set_mode("gui")
     gate.set_gui_callback(bridge.trigger_confirmation_modal)
@@ -149,6 +151,7 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
     )
 
     command_queue: queue.Queue[str | None] = queue.Queue(maxsize=8)
+    cloud_queue: queue.Queue[str | None] = queue.Queue(maxsize=4)
     worker_stop = threading.Event()
     dedupe_lock = threading.Lock()
     last_voice_norm = ""
@@ -239,6 +242,39 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
             bridge.set_state("thinking")
         _process_command(text)
 
+    def _deliver_reply(reply: str, started_at: float) -> None:
+        bridge.set_reply_text(reply)
+        logger.info("Command response ready in %.2fs", time.perf_counter() - started_at)
+        bridge.add_log(f"Ultron: {reply[:80]}")
+        if bridge.ttsEnabled and reply:
+            speaker.speak_async(reply)
+        else:
+            bridge.set_state("idle")
+
+    def _cloud_worker() -> None:
+        while not worker_stop.is_set():
+            try:
+                text = cloud_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if text is None:
+                break
+            try:
+                started = time.perf_counter()
+                set_progress(f"Thinking: {text[:42]}", active=True)
+                bridge.set_state("thinking")
+                reply = brain.ask(text)
+                failed = reply.startswith(("I couldn't reach", "I hit an error", "I'm rate limited"))
+                set_progress("Failed: Cloud error" if failed else "Completed: Ready.", active=False)
+                _deliver_reply(reply, started)
+            except Exception as exc:
+                logger.exception("Cloud worker failed")
+                set_progress(f"Failed: {exc}", active=False)
+                bridge.set_reply_text(f"Something went wrong: {exc}")
+                bridge.set_state("idle")
+            finally:
+                cloud_queue.task_done()
+
     def _command_worker() -> None:
         while not worker_stop.is_set():
             try:
@@ -251,27 +287,17 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
             try:
                 command_started = time.perf_counter()
                 bridge.set_transcript(text)
-                bridge.set_state("thinking")
-                handled_locally = False
                 reply = bridge.try_ui_voice_command(text)
-                if reply is not None:
-                    handled_locally = True
                 if reply is None:
                     reply = try_local_intent(text)
-                    if reply is not None:
-                        handled_locally = True
-                if reply is None:
-                    reply = brain.ask(text)
-                elif handled_locally:
+                if reply is not None:
                     brain.record_turn(text, reply)
-                bridge.set_reply_text(reply)
-                logger.info("Command response ready in %.2fs", time.perf_counter() - command_started)
-                bridge.add_log(f"Ultron: {reply[:80]}")
-
-                if bridge.ttsEnabled and reply:
-                    speaker.speak_async(reply)
+                    _deliver_reply(reply, command_started)
                 else:
-                    bridge.set_state("idle")
+                    try:
+                        cloud_queue.put_nowait(text)
+                    except queue.Full:
+                        bridge.set_reply_text("Still working on a previous cloud/build task. Ask 'is it working' for status.")
             except Exception as exc:
                 logger.exception("Command processing failed")
                 bridge.set_reply_text(f"Something went wrong: {exc}")
@@ -281,6 +307,8 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
 
     worker = threading.Thread(target=_command_worker, name="UltronCommandWorker", daemon=True)
     worker.start()
+    cloud_worker = threading.Thread(target=_cloud_worker, name="UltronCloudWorker", daemon=True)
+    cloud_worker.start()
 
     listener = VoiceListener(
         on_command=_process_voice_command,
@@ -330,10 +358,11 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
 
     def _on_cleanup() -> None:
         worker_stop.set()
-        try:
-            command_queue.put_nowait(None)
-        except queue.Full:
-            pass
+        for q in (command_queue, cloud_queue):
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
         listener.stop()
         speaker.stop()
         memory.close()

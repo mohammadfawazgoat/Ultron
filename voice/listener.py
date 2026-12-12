@@ -322,6 +322,10 @@ class VoiceListener:
                 return ""
             if not cleaned_lower:
                 return ""
+            rep_words = [w.strip(".,!?") for w in cleaned_lower.split() if w.strip(".,!?")]
+            if len(rep_words) >= 6 and len(set(rep_words)) <= 2:
+                logger.debug("Ignored Whisper repetition hallucination (%d words).", len(rep_words))
+                return ""
             logger.info("STT decoded %d chars in %.2fs", len(text), time.perf_counter() - started_at)
             return text
         except Exception as exc:

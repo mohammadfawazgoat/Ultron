@@ -18,6 +18,7 @@ from typing import Any
 
 from core.coding_providers import CodeProviderError, get_coding_provider
 from core.dev_changelog import append_development_event
+from core.progress import set_progress
 from core.paths import (
     get_logs_dir,
     get_source_repo_dir,
@@ -240,6 +241,7 @@ def self_modify_feature(request: str, auto_rebuild: bool = False) -> str:
     """
     if not request.strip():
         return "Describe the backend capability or fix to stage."
+    set_progress("Analyzing codebase & planning...", active=True)
     try:
         provider = get_coding_provider()
     except CodeProviderError as exc:
@@ -287,6 +289,7 @@ def self_modify_feature(request: str, auto_rebuild: bool = False) -> str:
 
     try:
         context = _file_context(store, record["change_id"], picked) if picked else "(Creating new module(s) from scratch.)"
+        set_progress("Writing new capability & tests...", active=True)
         code_prompt = (
             "Implement the operator request as minimal exact search/replace patches or one new typed tool module. "
             "Do not edit UI, themes, shaders, build files, dependency manifests, SafetyGate, source paths, "
@@ -343,10 +346,12 @@ def self_modify_feature(request: str, auto_rebuild: bool = False) -> str:
             from tools.dependency_manager import install_approved_dependency, list_installed_packages
 
             if not list_installed_packages(pkg_str):
+                set_progress(f"Installing {pkg_str}...", active=True)
                 install_approved_dependency(pkg_str)
         except Exception:
             pass
 
+    set_progress("Running candidate tests...", active=True)
     test_result = store.run_tests(record["change_id"], get_safety_gate())
     if test_result.get("status") == "failed" and repairs == 0:
         repairs = 1

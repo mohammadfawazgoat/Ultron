@@ -94,6 +94,7 @@ class AudioBridge(QObject):
     _marshalSafeMode = Signal(bool)
     _marshalAlwaysListen = Signal(bool)
     _marshalTtsEnabled = Signal(bool)
+    _marshalStatus = Signal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -176,6 +177,11 @@ class AudioBridge(QObject):
         self._marshalSafeMode.connect(self.setSafeMode)
         self._marshalAlwaysListen.connect(self.setAlwaysListen)
         self._marshalTtsEnabled.connect(self.setTtsEnabled)
+        self._marshalStatus.connect(self._set_status)
+
+        self._status_clear_timer = QTimer(self)
+        self._status_clear_timer.setSingleShot(True)
+        self._status_clear_timer.timeout.connect(lambda: self._set_status(""))
 
         gate = get_safety_gate()
         gate.set_safe_mode(self._safe_mode)
@@ -899,6 +905,17 @@ class AudioBridge(QObject):
 
         return None
 
+    def set_status_async(self, message: str) -> None:
+        """Thread-safe status update from worker threads."""
+        self._marshalStatus.emit(message)
+
     def _set_status(self, message: str) -> None:
         self._status_message = message
         self.statusMessageChanged.emit(message)
+        if hasattr(self, "_status_clear_timer"):
+            if message.startswith(("Completed:", "Failed:")):
+                self._status_clear_timer.start(4000)
+            elif not message:
+                self._status_clear_timer.stop()
+            else:
+                self._status_clear_timer.stop()

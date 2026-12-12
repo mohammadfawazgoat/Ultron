@@ -72,6 +72,21 @@ class SelfThinkingRoutingTests(unittest.TestCase):
                         safety_logger.removeHandler(handler)
                         handler.close()
 
+    def test_progress_tracker_reports_active_and_completed_states(self) -> None:
+        from core.progress import get_progress_summary, set_progress
+
+        seen: list[str] = []
+        from core.progress import register_progress_listener
+
+        register_progress_listener(seen.append)
+        set_progress("Installing pdf2docx...", active=True)
+        self.assertIn("Still working on: Installing pdf2docx...", get_progress_summary())
+        self.assertIn("Still working on: Installing pdf2docx...", try_local_intent("is it working") or "")
+        set_progress("Ready.", active=False)
+        self.assertIn("Last task finished: Ready.", get_progress_summary())
+        self.assertTrue(any(m.startswith("Working:") for m in seen))
+        self.assertTrue(any(m.startswith("Completed:") for m in seen))
+
 
 if __name__ == "__main__":
     unittest.main()

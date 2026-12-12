@@ -94,6 +94,38 @@ Item {
         }
     }
 
+    // Minimal auto-hiding status pill while thinking/working or right after completion
+    Rectangle {
+        visible: !holoRoot.confirmOpen && (bridge.state === "thinking" || bridge.statusMessage.length > 0)
+        anchors.horizontalCenter: parent.horizontalCenter
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 8
+        width: Math.min(360, statusRow.implicitWidth + 24)
+        height: 28
+        radius: 14
+        color: Qt.rgba(panelColor.r, panelColor.g, panelColor.b, 0.90)
+        border.color: bridge.statusMessage.indexOf("Completed:") === 0 ? "#28A745" : accentPrimary
+        border.width: 1
+
+        RowLayout {
+            id: statusRow
+            anchors.centerIn: parent
+            spacing: 7
+            Rectangle {
+                width: 8; height: 8; radius: 4
+                color: bridge.statusMessage.indexOf("Completed:") === 0 ? "#28A745" : (bridge.statusMessage.indexOf("Failed:") === 0 ? "#D9383A" : accentSecondary)
+            }
+            Text {
+                text: bridge.statusMessage.length > 0 ? bridge.statusMessage : "Working..."
+                color: textColor
+                font.pixelSize: 11
+                font.bold: true
+                elide: Text.ElideRight
+                Layout.maximumWidth: 310
+            }
+        }
+    }
+
     // Non-blocking Safety Gate modal only when a destructive action requires confirmation
     Rectangle {
         visible: holoRoot.confirmOpen
