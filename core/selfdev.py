@@ -42,13 +42,18 @@ PROTECTED_PATHS = frozenset(
 )
 NEW_TOOL_ALLOWED_IMPORTS = frozenset(
     {
-        "__future__", "typing", "collections", "dataclasses", "datetime", "json",
-        "math", "re", "statistics", "enum", "time", "decimal", "functools",
-        "itertools", "logging", "csv", "io", "urllib", "sqlite3",
+        "__future__", "typing", "typing_extensions", "collections", "dataclasses", "datetime",
+        "json", "math", "re", "statistics", "enum", "time", "decimal", "functools",
+        "itertools", "logging", "csv", "io", "urllib", "urllib3", "sqlite3",
         "html", "xml", "hashlib", "base64", "uuid", "random", "string",
-        "textwrap", "difflib", "psutil", "pydantic", "numpy", "PIL",
-        "httpx", "requests", "bs4", "openpyxl", "pandas", "pptx", "docx",
-        "pypdf", "fitz", "yt_dlp", "playwright", "core", "tools",
+        "textwrap", "difflib", "asyncio", "threading", "queue", "gzip", "zipfile",
+        "tarfile", "toml", "tomllib", "shlex", "webbrowser", "tkinter",
+        "psutil", "pydantic", "numpy", "scipy", "matplotlib", "sympy", "PIL",
+        "httpx", "requests", "aiohttp", "bs4", "lxml", "openpyxl", "pandas",
+        "pptx", "docx", "pypdf", "pdf2docx", "fitz", "yt_dlp", "pytube", "pytubefix",
+        "playwright", "browser_cookie3", "pyautogui", "pyperclip", "pygame",
+        "qrcode", "pytesseract", "markdown", "yaml", "cv2", "moviepy",
+        "faster_whisper", "sounddevice", "soundfile", "core", "tools",
     }
 )
 NEW_TOOL_FORBIDDEN_CALLS = frozenset(
@@ -403,7 +408,7 @@ class SelfDevelopmentStore:
             )
 
         for statement in getattr(tree, "body", []):
-            if isinstance(statement, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if isinstance(statement, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     if statement.decorator_list:
                         errors.append(f"function '{statement.name}' cannot use module-load decorators")

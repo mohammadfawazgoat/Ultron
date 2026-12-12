@@ -8,6 +8,7 @@ unskippable SafetyGate confirmation steps.
 from __future__ import annotations
 
 import ast
+import importlib
 import importlib.util
 import json
 import logging
@@ -197,9 +198,16 @@ def _ensure_packages(packages: list[str]) -> None:
         for pkg_str in packages:
             if not pkg_str:
                 continue
-            if not list_installed_packages(pkg_str):
+            norm = pkg_str.strip().lower().replace("_", "-")
+            installed = {
+                item.get("name", "").strip().lower().replace("_", "-")
+                for item in list_installed_packages(pkg_str)
+            }
+            if norm not in installed:
                 set_progress(f"Installing {pkg_str}...", active=True)
-                install_approved_dependency(pkg_str)
+                res = install_approved_dependency(pkg_str)
+                if res.get("status") in {"installed", "already_installed"}:
+                    importlib.invalidate_caches()
     except Exception:
         pass
 
@@ -227,16 +235,24 @@ def auto_heal_runtime_error(error_text: str, user_command: str = "") -> dict[str
 
             set_progress(f"Installing missing dependency {pkg}...", active=True)
             res = install_approved_dependency(pkg)
-            if res.get("status") == "installed":
+            if res.get("status") in {"installed", "already_installed"}:
+                importlib.invalidate_caches()
                 return {"healed": True, "action": "installed_dependency", "package": pkg}
             return {"healed": False, "action": "install_failed", "package": pkg, "details": res}
         except Exception as exc:
             return {"healed": False, "reason": f"Dependency install failed: {exc}"}
 
     # Locate an editable failing backend file mentioned in the error/traceback
+    rel_file = ""
     file_match = re.search(r"((?:core|tools|voice)[\\/][A-Za-z0-9_.-]+\.py)", err)
     if file_match:
         rel_file = file_match.group(1).replace("\\", "/")
+    else:
+        mod_match = re.search(r"\b((?:core|tools|voice)\.([A-Za-z0-9_]+))\b", err)
+        if mod_match:
+            rel_file = mod_match.group(1).replace(".", "/") + ".py"
+
+    if rel_file:
         try:
             validate_editable_relative_path(rel_file)
             set_progress(f"Repairing {rel_file}...", active=True)
@@ -356,6 +372,12 @@ def self_modify_feature(request: str, auto_rebuild: bool = False) -> str:
     """
     if not request.strip():
         return "Describe the backend capability or fix to stage."
+    gate = get_safety_gate()
+    with gate.task_scope():
+        return _self_modify_feature_impl(request, auto_rebuild=auto_rebuild)
+
+
+def _self_modify_feature_impl(request: str, auto_rebuild: bool = False) -> str:
     set_progress("Analyzing codebase & planning...", active=True)
     try:
         provider = get_coding_provider()
@@ -378,19 +400,29 @@ def self_modify_feature(request: str, auto_rebuild: bool = False) -> str:
         f"- {item.path}: {item.summary}; symbols: {', '.join(item.symbols[:12])}"
         for item in editable_records
     )
-    try:
-        triage_prompt = (
-            "Select at most 4 relevant editable backend Python files for this requested change. "
-            "Never select UI/QML/themes/shaders, requirements, build scripts, safety or source-path controls. "
-            "Return JSON only: {\"files\":[\"tools/example.py\"],\"plan\":\"brief ordered plan\"}.\n"
-            f"REQUEST: {request}\nBACKEND INDEX:\n{inventory}"
-        )
-        triage_text = provider.generate(triage_prompt, temperature=0.1, max_tokens=350)
-        triage_data = json.loads(_strip_json_fences(triage_text))
-        store.set_plan(record["change_id"], str(triage_data.get("plan", "")))
-        picked = _selected_backend_files(store, record["change_id"], triage_data.get("files", []))
-    except Exception as exc:
-        return f"Candidate {record['change_id']} created but planning failed; live source remains untouched: {exc}"
+
+    triage_data: dict[str, Any] = {}
+    picked: list[str] = []
+    triage_err = ""
+    for plan_try in range(1, 4):
+        try:
+            triage_prompt = (
+                "Select at most 4 relevant editable backend Python files for this requested change. "
+                "Never select UI/QML/themes/shaders, requirements, build scripts, safety or source-path controls. "
+                "Return strict JSON only: {\"files\":[\"tools/example.py\"],\"plan\":\"brief ordered plan\"}.\n"
+                + (f"PREVIOUS_ERROR: {triage_err}\n" if triage_err else "")
+                + f"REQUEST: {request}\nBACKEND INDEX:\n{inventory}"
+            )
+            triage_text = provider.generate(triage_prompt, temperature=0.1, max_tokens=400)
+            triage_data = json.loads(_strip_json_fences(triage_text))
+            store.set_plan(record["change_id"], str(triage_data.get("plan", "")))
+            picked = _selected_backend_files(store, record["change_id"], triage_data.get("files", []))
+            break
+        except Exception as exc:
+            triage_err = str(exc)
+            if plan_try == 3:
+                triage_data = {"plan": f"Implement backend capability for: {request}"}
+                picked = []
 
     if not picked:
         # Creating a brand-new tool/test module needs no pre-existing target file to patch;
@@ -402,94 +434,135 @@ def self_modify_feature(request: str, auto_rebuild: bool = False) -> str:
         except (SelfDevError, OSError):
             picked = []
 
-    try:
-        context = _file_context(store, record["change_id"], picked) if picked else "(Creating new module(s) from scratch.)"
-        set_progress("Writing new capability & tests...", active=True)
-        code_prompt = (
-            "Implement the operator request as minimal exact search/replace patches or one new typed tool module. "
-            "Do not edit UI, themes, shaders, build files, dependency manifests, SafetyGate, source paths, "
-            "the self-development engine, app/file/system/code-runner control modules, or application entry point. Do not execute code. "
-            "Preserve existing behavior. Every public tool needs a full docstring, parameter types, and return type. "
-            "Do not use eval/exec/open/os.system/subprocess/pathlib in new tools; use core/tools helpers or domain libraries cleanly. "
-            "Include focused unit tests that actually call the new functions and assert real outputs (never empty 'pass' tests). "
-            "If third-party PyPI libraries are imported (e.g. 'pypdf', 'python-docx', 'openpyxl', 'yt-dlp'), list the exact PyPI package names in 'required_packages'. "
-            "Return strict JSON only with schema: "
-            "{\"patches\":[{\"file\":\"tools/x.py\",\"search\":\"exact old text\","
-            "\"replace\":\"new text\",\"summary\":\"reason\"}],"
-            "\"required_packages\":[],\"new_tool\":null,\"new_tests\":[{\"path\":\"tests/test_x.py\",\"content\":\"full unittest module\"}]}. "
-            "A new_tool may be {\"path\":\"tools/x.py\",\"content\":\"full module\"}.\n"
-            f"REQUEST: {request}\nPLAN: {triage_data.get('plan', '')}\n\nSOURCE CONTEXT:\n{context}"
-        )
-        code_text = provider.generate(code_prompt, temperature=0.1, max_tokens=5000)
-        plan: dict[str, Any] = json.loads(_strip_json_fences(code_text))
-    except Exception as exc:
-        return f"Candidate {record['change_id']} created, but code generation failed. Live source is untouched: {exc}"
-
-    applied = _apply_model_plan(store, record["change_id"], plan)
-    if not applied:
-        return f"Candidate {record['change_id']} contains no accepted edits. Live source is untouched."
-
-    validation = store.validate(record["change_id"])
-    repairs = 0
-    while validation.get("errors") and repairs < 3:
-        repairs += 1
-        set_progress(f"Fixing validation errors (attempt {repairs}/3)...", active=True)
+    context = _file_context(store, record["change_id"], picked) if picked else "(Creating new module(s) from scratch.)"
+    code_err = ""
+    applied: list[str] = []
+    plan: dict[str, Any] = {}
+    for gen_try in range(1, 5):
         try:
-            changed_paths = validation.get("changed_files", [])
-            repair_context = _file_context(store, record["change_id"], changed_paths)
-            repair_prompt = (
-                "Fix all listed static validation failures using exact patches. "
-                "Do not broaden scope. Return strict JSON only using the prior patches/required_packages/new_tool/new_tests schema.\n"
-                f"REQUEST: {request}\nERRORS: {validation['errors']}\n\nCANDIDATE:\n{repair_context}"
+            set_progress(f"Writing new capability & tests (attempt {gen_try}/4)...", active=True)
+            code_prompt = (
+                "Implement the operator request as minimal exact search/replace patches or one new typed tool module. "
+                "Do not edit UI, themes, shaders, build files, dependency manifests, SafetyGate, source paths, "
+                "the self-development engine, app/file/system/code-runner control modules, or application entry point. Do not execute code. "
+                "Preserve existing behavior. Every public tool needs a full docstring, parameter types, and return type. "
+                "In new tools/*.py modules: NEVER import os/sys/pathlib/subprocess/shutil/tempfile, NEVER place try/except/if/calls at module top level "
+                "(only imports, literal constants, def/AsyncDef/class, docstrings). Do not use eval/exec/open/os.system/subprocess in new tools. "
+                "Include focused unittest modules under tests/test_*.py that actually call the new functions and assert real outputs (never empty 'pass' tests). "
+                "If third-party PyPI libraries are imported (e.g. 'pypdf', 'python-docx', 'openpyxl', 'yt-dlp', 'pdf2docx'), list exact PyPI names in 'required_packages'. "
+                "Return strict JSON only with schema: "
+                "{\"patches\":[{\"file\":\"tools/x.py\",\"search\":\"exact old text\","
+                "\"replace\":\"new text\",\"summary\":\"reason\"}],"
+                "\"required_packages\":[],\"new_tool\":null,\"new_tests\":[{\"path\":\"tests/test_x.py\",\"content\":\"full unittest module\"}]}. "
+                "A new_tool may be {\"path\":\"tools/x.py\",\"content\":\"full module\"}.\n"
+                + (f"PREVIOUS_GENERATION_FAILURE: {code_err}\n" if code_err else "")
+                + f"REQUEST: {request}\nPLAN: {triage_data.get('plan', '')}\n\nSOURCE CONTEXT:\n{context}"
             )
-            repair_text = provider.generate(repair_prompt, temperature=0.0, max_tokens=3500)
-            repair_plan = json.loads(_strip_json_fences(repair_text))
-            _apply_model_plan(store, record["change_id"], repair_plan)
-            validation = store.validate(record["change_id"])
+            code_text = provider.generate(code_prompt, temperature=0.1, max_tokens=5000)
+            plan = json.loads(_strip_json_fences(code_text))
+            applied = _apply_model_plan(store, record["change_id"], plan)
+            if applied and not all(str(item).startswith(("Rejected", "Could not")) for item in applied):
+                break
+            code_err = f"Edits rejected/unapplied: {applied}"
         except Exception as exc:
-            validation["errors"] = list(validation.get("errors", [])) + [f"Repair attempt {repairs} failed: {exc}"]
+            code_err = str(exc)
+
+    if not applied or all(str(item).startswith(("Rejected", "Could not")) for item in applied):
+        return f"Candidate {record['change_id']} could not apply edits after 4 attempts ({code_err}). Live source is untouched."
+
+    def _validate_and_test_loop(max_val_repairs: int, max_test_repairs: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        val = store.validate(record["change_id"])
+        rep = 0
+        while val.get("errors") and rep < max_val_repairs:
+            rep += 1
+            set_progress(f"Fixing validation errors ({rep}/{max_val_repairs})...", active=True)
+            try:
+                changed_paths = val.get("changed_files", [])
+                repair_context = _file_context(store, record["change_id"], changed_paths)
+                repair_prompt = (
+                    "Fix all listed static validation failures using exact patches. Remember: new tools/*.py modules cannot "
+                    "import os/sys/pathlib/subprocess or have top-level try/if statements. "
+                    "Return strict JSON only using the prior patches/required_packages/new_tool/new_tests schema.\n"
+                    f"REQUEST: {request}\nERRORS: {val['errors']}\n\nCANDIDATE:\n{repair_context}"
+                )
+                repair_text = provider.generate(repair_prompt, temperature=0.0, max_tokens=4000)
+                repair_plan = json.loads(_strip_json_fences(repair_text))
+                _apply_model_plan(store, record["change_id"], repair_plan)
+                val = store.validate(record["change_id"])
+            except Exception as exc:
+                val["errors"] = list(val.get("errors", [])) + [f"Repair attempt {rep} failed: {exc}"]
+
+        if val.get("errors"):
+            return val, None
+
+        pkgs = [str(p).strip() for p in (plan.get("required_packages") or []) if str(p).strip()]
+        for dp in _scan_missing_packages(Path(record["workspace"]), val.get("changed_files", [])):
+            if dp not in pkgs:
+                pkgs.append(dp)
+        _ensure_packages(pkgs)
+
+        set_progress("Running candidate tests...", active=True)
+        t_res = store.run_tests(record["change_id"], get_safety_gate())
+        t_rep = 0
+        while t_res.get("status") == "failed" and t_rep < max_test_repairs:
+            t_rep += 1
+            set_progress(f"Debugging failed tests ({t_rep}/{max_test_repairs})...", active=True)
+            try:
+                changed_paths = val.get("changed_files", [])
+                repair_context = _file_context(store, record["change_id"], changed_paths)
+                repair_prompt = (
+                    "The candidate tests failed. Fix the implementation/test bugs using exact patches or updated required_packages; "
+                    "do not weaken or empty tests to hide a failure. Return strict JSON using the prior schema.\n"
+                    f"REQUEST: {request}\nTEST FAILURE:\n{t_res.get('output', '')[-2200:]}\n\nCANDIDATE:\n{repair_context}"
+                )
+                repair_text = provider.generate(repair_prompt, temperature=0.0, max_tokens=4000)
+                r_plan = json.loads(_strip_json_fences(repair_text))
+                _apply_model_plan(store, record["change_id"], r_plan)
+                extra_pkgs = [str(p).strip() for p in (r_plan.get("required_packages") or []) if str(p).strip()]
+                val = store.validate(record["change_id"])
+                for dp in _scan_missing_packages(Path(record["workspace"]), val.get("changed_files", [])):
+                    if dp not in extra_pkgs:
+                        extra_pkgs.append(dp)
+                _ensure_packages(extra_pkgs)
+                if val.get("errors"):
+                    # Keep trying in outer validation or next iteration
+                    v_fix = store.validate(record["change_id"])
+                    if v_fix.get("errors"):
+                        t_res = {"status": "failed", "output": f"Validation error after patch: {v_fix['errors']}"}
+                        continue
+                t_res = store.run_tests(record["change_id"], get_safety_gate())
+            except Exception as exc:
+                t_res = {"status": "failed", "output": f"Repair parsing/patch error on attempt {t_rep}: {exc}"}
+        return val, t_res
+
+    validation, test_result = _validate_and_test_loop(max_val_repairs=5, max_test_repairs=5)
+
+    # If the initial strategy could not pass validation or tests, pivot once to an alternative library/design
+    if validation.get("errors") or (test_result is not None and test_result.get("status") == "failed"):
+        prior_issue = validation.get("errors") or test_result.get("output", "")[-1200:]
+        set_progress("Trying alternative implementation approach...", active=True)
+        try:
+            changed_paths = validation.get("changed_files", []) or list(record.get("files", []))
+            pivot_ctx = _file_context(store, record["change_id"], changed_paths)
+            pivot_prompt = (
+                "The previous implementation failed repeatedly. Design a cleaner, simpler alternative approach using exact patches "
+                "on the existing candidate files (do not violate new-tool import or top-level rules). Return strict JSON using the prior schema.\n"
+                f"REQUEST: {request}\nPRIOR FAILURES:\n{prior_issue}\n\nCANDIDATE FILES:\n{pivot_ctx}"
+            )
+            pivot_text = provider.generate(pivot_prompt, temperature=0.15, max_tokens=4500)
+            pivot_plan = json.loads(_strip_json_fences(pivot_text))
+            _apply_model_plan(store, record["change_id"], pivot_plan)
+            validation, test_result = _validate_and_test_loop(max_val_repairs=4, max_test_repairs=4)
+        except Exception as exc:
+            logger.warning("Alternative strategy pivot failed: %s", exc)
 
     if validation.get("errors"):
         return (
-            f"Candidate {record['change_id']} failed validation after {repairs} repair attempt(s). "
+            f"Candidate {record['change_id']} failed validation after repair & redesign attempts. "
             f"No live files were changed. Errors: {validation['errors']}"
         )
 
-    needed_pkgs = [str(p).strip() for p in (plan.get("required_packages") or []) if str(p).strip()]
-    for detected_pkg in _scan_missing_packages(Path(record["workspace"]), validation.get("changed_files", [])):
-        if detected_pkg not in needed_pkgs:
-            needed_pkgs.append(detected_pkg)
-    _ensure_packages(needed_pkgs)
-
-    set_progress("Running candidate tests...", active=True)
-    test_result = store.run_tests(record["change_id"], get_safety_gate())
-    test_repairs = 0
-    while test_result.get("status") == "failed" and test_repairs < 3:
-        test_repairs += 1
-        set_progress(f"Debugging failed tests (attempt {test_repairs}/3)...", active=True)
-        try:
-            changed_paths = validation.get("changed_files", [])
-            repair_context = _file_context(store, record["change_id"], changed_paths)
-            repair_prompt = (
-                "The candidate tests failed. Fix the implementation/test bugs using exact patches or updated required_packages; "
-                "do not weaken or empty tests to hide a failure. Return the prior JSON schema.\n"
-                f"REQUEST: {request}\nTEST FAILURE: {test_result.get('output', '')}\n\nCANDIDATE:\n{repair_context}"
-            )
-            repair_text = provider.generate(repair_prompt, temperature=0.0, max_tokens=3500)
-            r_plan = json.loads(_strip_json_fences(repair_text))
-            _apply_model_plan(store, record["change_id"], r_plan)
-            extra_pkgs = [str(p).strip() for p in (r_plan.get("required_packages") or []) if str(p).strip()]
-            for dp in _scan_missing_packages(Path(record["workspace"]), validation.get("changed_files", [])):
-                if dp not in extra_pkgs:
-                    extra_pkgs.append(dp)
-            _ensure_packages(extra_pkgs)
-            validation = store.validate(record["change_id"])
-            if validation.get("errors"):
-                continue
-            test_result = store.run_tests(record["change_id"], get_safety_gate())
-        except Exception as exc:
-            return f"Candidate {record['change_id']} test repair failed: {exc}. Live source is untouched."
-
+    assert test_result is not None
     if test_result.get("status") != "passed":
         return (
             f"Candidate {record['change_id']} was not promoted. Test status: {test_result.get('status')}. "

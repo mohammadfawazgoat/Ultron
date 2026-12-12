@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 import queue
+import re
 import sys
 import threading
 import time
@@ -200,11 +201,39 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
             lowered = cleaned.lower()
             words = set(lowered.split())
             if words & {"yes", "allow", "confirm", "approve", "proceed", "y", "ok"}:
+                if "everything" in words or "all" in words or "always" in words:
+                    gate.grant_session_execution("voice_allow_everything")
                 bridge.resolveConfirmation("", True)
                 return
             if words & {"no", "deny", "cancel", "abort", "n", "stop"}:
                 bridge.resolveConfirmation("", False)
                 return
+
+        allow_norm = re.sub(r"^(?:hey\s+|ok\s+|okay\s+|hi\s+)?ultron\s+", "", normalize_text(cleaned)).strip()
+        if allow_norm in {
+            "allow everything", "allow all", "allow all actions",
+            "allow all commands", "auto allow everything", "stop prompting",
+        }:
+            def _confirm_session_grant() -> None:
+                from core.safety import RiskLevel
+
+                ok = gate.confirm(
+                    "grant_session_execution",
+                    "Allow shell commands, scripts, tests, and file edits without re-prompting until Ultron closes?",
+                    risk_hint=RiskLevel.CONFIRM_REQUIRED,
+                )
+                if ok:
+                    gate.grant_session_execution("voice_allow_everything")
+                    msg = "Execution and file edits allowed for this session until you close me."
+                else:
+                    msg = "Session-wide approval declined."
+                bridge.set_reply_text(msg)
+                bridge.set_state("idle")
+                if bridge.ttsEnabled:
+                    speaker.speak_async(msg)
+
+            threading.Thread(target=_confirm_session_grant, daemon=True).start()
+            return
 
         try:
             command_queue.put_nowait(cleaned)
@@ -251,6 +280,32 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
         else:
             bridge.set_state("idle")
 
+    def _is_retryable_failure_reply(reply_text: str) -> bool:
+        low = (reply_text or "").strip().lower()
+        if not low:
+            return True
+        if any(
+            skip in low
+            for skip in (
+                "api key is not configured",
+                "rate limit",
+                "rate limited",
+                "awaiting_approval",
+                "awaiting approval",
+                "safetygate",
+                "declined",
+            )
+        ):
+            return False
+        return (
+            low.startswith(("i couldn't reach", "i hit an error", "something went wrong"))
+            or "no module named" in low
+            or "failed validation" in low
+            or "staging a backend feature" in low
+            or "crashed upon birth" in low
+            or "command failed" in low
+        )
+
     def _cloud_worker() -> None:
         from core.brain import LAST_TOOL_LOAD_ERRORS
         from tools.self_engineer import auto_heal_runtime_error
@@ -267,36 +322,58 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
                 set_progress(f"Thinking: {text[:42]}", active=True)
                 bridge.set_state("thinking")
 
-                reply = ""
-                for attempt in range(1, 4):
-                    try:
-                        # Auto-heal any broken tool module before executing the request.
-                        if LAST_TOOL_LOAD_ERRORS:
-                            broken_mod, broken_err = next(iter(LAST_TOOL_LOAD_ERRORS.items()))
-                            set_progress(f"Fixing {broken_mod} ({attempt}/3)...", active=True)
-                            heal = auto_heal_runtime_error(f"{broken_mod}: {broken_err}", user_command=text)
-                            if heal.get("healed"):
-                                brain._refresh_tool_registry_if_changed(force=True)
-                                continue
+                with gate.task_scope():
+                    reply = ""
+                    prompt_for_attempt = text
+                    max_attempts = 5
+                    for attempt in range(1, max_attempts + 1):
+                        if worker_stop.is_set() or (attempt > 1 and not cloud_queue.empty()):
+                            break
+                        try:
+                            # Auto-heal any broken tool module before executing the request.
+                            if LAST_TOOL_LOAD_ERRORS:
+                                broken_mod, broken_err = next(iter(LAST_TOOL_LOAD_ERRORS.items()))
+                                set_progress(f"Fixing {broken_mod} ({attempt}/{max_attempts})...", active=True)
+                                heal = auto_heal_runtime_error(f"{broken_mod}: {broken_err}", user_command=text)
+                                if heal.get("healed"):
+                                    brain._refresh_tool_registry_if_changed(force=True)
+                                    continue
 
-                        reply = brain.ask(text)
-                        if LAST_TOOL_LOAD_ERRORS:
-                            broken_mod, broken_err = next(iter(LAST_TOOL_LOAD_ERRORS.items()))
-                            set_progress(f"Fixing {broken_mod} ({attempt}/3)...", active=True)
-                            heal = auto_heal_runtime_error(f"{broken_mod}: {broken_err}", user_command=text)
-                            if heal.get("healed"):
-                                brain._refresh_tool_registry_if_changed(force=True)
+                            reply = brain.ask(prompt_for_attempt)
+                            if LAST_TOOL_LOAD_ERRORS:
+                                broken_mod, broken_err = next(iter(LAST_TOOL_LOAD_ERRORS.items()))
+                                set_progress(f"Fixing {broken_mod} ({attempt}/{max_attempts})...", active=True)
+                                heal = auto_heal_runtime_error(f"{broken_mod}: {broken_err}", user_command=text)
+                                if heal.get("healed"):
+                                    brain._refresh_tool_registry_if_changed(force=True)
+                                    continue
+
+                            if attempt < max_attempts and _is_retryable_failure_reply(reply):
+                                set_progress(f"Retrying & fixing ({attempt}/{max_attempts})...", active=True)
+                                heal = auto_heal_runtime_error(reply, user_command=text)
+                                if heal.get("healed"):
+                                    brain._refresh_tool_registry_if_changed(force=True)
+                                prompt_for_attempt = (
+                                    f"Attempt {attempt} did not finish the task ({reply[:200]}). "
+                                    "Do NOT give up or repeat the same failing step. Inspect active window/screen/clipboard "
+                                    "or list_self_changes(), fix any error or missing step, try an alternative working approach, "
+                                    f"and execute the original request cleanly: {text}"
+                                )
                                 continue
-                        break
-                    except Exception as err:
-                        logger.warning("Attempt %d failed: %s", attempt, err)
-                        if attempt < 3:
-                            set_progress(f"Auto-fixing error ({attempt}/3)...", active=True)
-                            heal = auto_heal_runtime_error(str(err), user_command=text)
-                            if heal.get("healed"):
-                                brain._refresh_tool_registry_if_changed(force=True)
+                            break
+                        except Exception as err:
+                            logger.warning("Attempt %d failed: %s", attempt, err)
+                            if attempt < max_attempts:
+                                set_progress(f"Auto-fixing error ({attempt}/{max_attempts})...", active=True)
+                                heal = auto_heal_runtime_error(str(err), user_command=text)
+                                if heal.get("healed"):
+                                    brain._refresh_tool_registry_if_changed(force=True)
+                                prompt_for_attempt = (
+                                    f"Previous attempt raised {err!r}. Diagnose the issue, fix or adapt your approach, "
+                                    f"and complete: {text}"
+                                )
                                 continue
-                        raise
+                            raise
 
                 failed = reply.startswith(("I couldn't reach", "I hit an error", "I'm rate limited"))
                 set_progress("Failed: Cloud error" if failed else "Completed: Ready.", active=False)

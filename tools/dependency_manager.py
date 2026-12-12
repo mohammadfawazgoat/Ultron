@@ -23,11 +23,35 @@ def _venv_python(repo_root: Path) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+def _installed_venv_version(interpreter: Path, package: str, repo_root: Path) -> str | None:
+    """Return the installed version in the target venv if present, else None."""
+    try:
+        proc = subprocess.run(
+            [str(interpreter), "-m", "pip", "show", package],
+            cwd=str(repo_root),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                if line.lower().startswith("version:"):
+                    return line.split(":", 1)[1].strip() or "installed"
+            return "installed"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
 def install_approved_dependency(package: str, version: str = "") -> dict[str, Any]:
     """Install one pinned Python package into the source checkout's virtualenv.
 
-    This intentionally does not edit requirements.txt. It asks for a mandatory
-    confirmation showing the exact package specification before running pip.
+    This intentionally does not edit requirements.txt. It skips prompting when the
+    requested package (and optional pinned version) is already present in `.venv`,
+    and otherwise asks for a mandatory confirmation showing the exact package
+    specification before running pip.
 
     Args:
         package: PyPI package name, letters/numbers/dots/dashes/underscores only.
@@ -52,6 +76,18 @@ def install_approved_dependency(package: str, version: str = "") -> dict[str, An
         return {
             "error": "The source checkout has no .venv\\Scripts\\python.exe; refusing to install "
             "into an unknown interpreter. Create the project virtualenv first."
+        }
+
+    existing_ver = _installed_venv_version(interpreter, name, repo_root)
+    if existing_ver and (not pinned or existing_ver == pinned):
+        import importlib
+
+        importlib.invalidate_caches()
+        return {
+            "status": "already_installed",
+            "spec": spec,
+            "version": existing_ver,
+            "output": f"{name} ({existing_ver}) is already installed in .venv.",
         }
 
     gate = get_safety_gate()

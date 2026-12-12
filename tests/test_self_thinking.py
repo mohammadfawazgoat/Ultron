@@ -165,6 +165,57 @@ class SelfThinkingRoutingTests(unittest.TestCase):
         mod = importlib.import_module("tools.pdf_to_word")
         self.assertTrue(hasattr(mod, "convert_pdf_to_word"))
 
+    def test_safety_gate_task_and_session_grants_skip_repeat_prompts_but_keep_lifecycle_gated(self) -> None:
+        import logging
+        import os
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"ULTRON_DATA_DIR": tmp}):
+            from core.safety import SafetyGate
+
+            gate = SafetyGate(safe_mode=True, mode="cli")
+            try:
+                prompts: list[str] = []
+                gate.set_cli_callback(lambda action, desc, details: prompts.append(action) or True)
+
+                with gate.task_scope():
+                    self.assertTrue(gate.confirm("run_shell_command", "Run 1", details="echo 1"))
+                    self.assertTrue(gate.confirm("run_shell_command", "Run 2", details="echo 2"))
+                    self.assertTrue(gate.confirm("selfdev_run_tests", "Test 1"))
+                    self.assertTrue(gate.confirm("selfdev_run_tests", "Test 2"))
+                    self.assertTrue(gate.confirm("self_promote_code", "Promote 1"))
+                    self.assertTrue(gate.confirm("self_promote_code", "Promote 2"))
+
+                self.assertEqual(
+                    prompts,
+                    ["run_shell_command", "selfdev_run_tests", "self_promote_code", "self_promote_code"],
+                )
+
+                prompts.clear()
+                gate.grant_session_execution("test")
+                self.assertTrue(gate.confirm("run_shell_command", "Session Run"))
+                self.assertTrue(gate.confirm("self_rebuild", "Rebuild"))
+                self.assertEqual(prompts, ["self_rebuild"])
+            finally:
+                safety_logger = logging.getLogger("ultron.safety")
+                for handler in list(safety_logger.handlers):
+                    if isinstance(handler, logging.FileHandler) and Path(handler.baseFilename).is_relative_to(Path(tmp)):
+                        safety_logger.removeHandler(handler)
+                        handler.close()
+
+    def test_install_approved_dependency_skips_prompt_when_already_installed(self) -> None:
+        from unittest.mock import patch
+        from tools import dependency_manager
+
+        with patch("tools.dependency_manager._installed_venv_version", return_value="2025.01.01"):
+            with patch("tools.dependency_manager.get_safety_gate") as mock_gate:
+                res = dependency_manager.install_approved_dependency("yt-dlp")
+        self.assertEqual(res.get("status"), "already_installed")
+        mock_gate.assert_not_called()
+
+
 
 
 if __name__ == "__main__":

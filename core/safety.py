@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
 import threading
 import uuid
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable
+from typing import Callable, Iterator
 
 from core.paths import ensure_user_data_dirs, get_logs_dir
 
@@ -45,7 +46,24 @@ ALWAYS_CONFIRM_ACTIONS = HIGH_RISK_ACTIONS | {
     "install_dependency",
     "modify_safety_controls",
     "forget_personal_memory",
+    "grant_session_execution",
 }
+
+# Repeatable execution/file actions that, once explicitly approved during a running
+# task (or via explicit session authorization), do not re-prompt every few seconds
+# while Ultron finishes multi-step execution/retries. Lifecycle gates like promotion,
+# rollback, rebuild, dependency installation, deletions, and registry edits still
+# prompt independently per operation.
+_TASK_REPEATABLE_ACTIONS = frozenset(
+    {
+        "run_shell_command",
+        "run_python_script",
+        "overwrite_file",
+        "write_text_file_overwrite",
+        "move_or_rename_file_overwrite",
+        "selfdev_run_tests",
+    }
+)
 
 HIGH_RISK_KEYWORDS = (
     "delete",
@@ -87,6 +105,9 @@ class SafetyGate:
         self.mode = mode  # "cli" or "gui"
         self._lock = threading.RLock()
         self._pending: dict[str, PendingConfirmation] = {}
+        self._task_scope_depth: int = 0
+        self._task_approved_actions: set[str] = set()
+        self._session_approved_actions: set[str] = set()
         self._gui_callback: Callable[[str, str, str, str], None] | None = None
         self._cli_callback: Callable[[str, str, str], bool] | None = None
         self._ensure_audit_logger()
@@ -165,6 +186,37 @@ class SafetyGate:
             pending.event.set()
             return True
 
+    def grant_session_execution(self, reason: str = "operator") -> None:
+        """Cache user-authorized execution/file-edit consent for this app session in memory."""
+        with self._lock:
+            self._session_approved_actions.update(_TASK_REPEATABLE_ACTIONS)
+        logger.info("SESSION-GRANT granted execution actions reason=%s", reason)
+
+    def revoke_session_execution(self) -> None:
+        """Clear any in-memory session or task approval grants."""
+        with self._lock:
+            self._session_approved_actions.clear()
+            self._task_approved_actions.clear()
+        logger.info("SESSION-GRANT revoked")
+
+    def has_session_execution_grant(self) -> bool:
+        """Return True if execution actions are authorized for the current session."""
+        with self._lock:
+            return bool(self._session_approved_actions)
+
+    @contextmanager
+    def task_scope(self) -> Iterator[None]:
+        """Scope repeatable execution confirmations to a single active user command/task."""
+        with self._lock:
+            self._task_scope_depth += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._task_scope_depth = max(0, self._task_scope_depth - 1)
+                if self._task_scope_depth == 0:
+                    self._task_approved_actions.clear()
+
     def confirm(
         self,
         action_name: str,
@@ -177,6 +229,15 @@ class SafetyGate:
         risk = self.classify_action(action_name, details, risk_hint=risk_hint)
         if risk == RiskLevel.SAFE:
             logger.info("AUTO-ALLOW SAFE action=%s desc=%s", action_name, description)
+            return True
+
+        normalized = action_name.strip().lower()
+        with self._lock:
+            in_session_grant = normalized in self._session_approved_actions
+            in_task_grant = self._task_scope_depth > 0 and normalized in self._task_approved_actions
+        if in_session_grant or in_task_grant:
+            scope_kind = "SESSION-GRANT" if in_session_grant else "TASK-GRANT"
+            logger.info("%s action=%s desc=%s", scope_kind, action_name, description)
             return True
 
         if not self.safe_mode:
@@ -192,6 +253,11 @@ class SafetyGate:
             )
         else:
             approved = self._confirm_cli(action_name, description, details)
+
+        if approved and normalized in _TASK_REPEATABLE_ACTIONS:
+            with self._lock:
+                if self._task_scope_depth > 0:
+                    self._task_approved_actions.add(normalized)
 
         logger.info(
             "DECISION approved=%s mode=%s action=%s desc=%s",
