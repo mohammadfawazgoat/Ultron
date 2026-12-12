@@ -25,3 +25,10 @@
 ## UI & Customization
 - Build the desktop HUD in **PySide6 + QML** featuring a frameless, always-on-top, transparent GLSL `ShaderEffect` energy orb driven in real time by `AudioBridge` (`state` and `level`).
 - Support a live-customizable JSON theme system (`themes/*.json`) with hot-swappable presets and real-time property updates in `SettingsDrawer.qml`.
+
+## Frozen UI and Self-Development Safety
+- The existing UI is final. Do not modify QML, shaders, theme colors/layout, icons, typography, animations, or interaction patterns.
+- Self-generated backend code must be staged in a separate Git worktree. Never patch the live checkout directly.
+- SafetyGate, source path resolution, self-development internals, coding providers, the dependency installer, the improvement scheduler, development history, code execution, file/app/system control modules, the entry point, dependency manifest, and rebuild script are protected from autonomous edits.
+- Candidate code is statically parsed/compiled before promotion. Candidate tests execute with the current user's permissions and therefore require a separate explicit confirmation; a Git worktree is not an OS sandbox.
+- Promotion, rollback, dependency installation, and rebuild each require a separate explicit user request and a non-bypassable SafetyGate confirmation. Never push code or releases to GitHub without the user's explicit request.

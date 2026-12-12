@@ -1,7 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for Ultron (--windowed --onedir --name Ultron)."""
 
+import sys
+
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+
+# `collect_submodules` resolves packages through sys.path; PyInstaller does not
+# always put the checkout on it, so add the spec directory explicitly.
+if SPECPATH not in sys.path:
+    sys.path.insert(0, SPECPATH)
 
 block_cipher = None
 
@@ -37,6 +44,18 @@ hiddenimports = [
     "PySide6.QtQuickControls2",
 ]
 hiddenimports += collect_submodules("tools")
+# Tools are shipped as hot-reloadable data files, so their core imports are not
+# discovered by static analysis. Bundle every core module explicitly.
+hiddenimports += collect_submodules("core")
+hiddenimports += [
+    "core.orchestrator",
+    "core.task_runs",
+    "core.coding_providers",
+    "core.capabilities",
+    "core.dev_changelog",
+    "core.improvement",
+    "core.selfdev",
+]
 
 a = Analysis(
     ["main.py"],

@@ -786,11 +786,21 @@ def _fuzzy_match_windows(query: str) -> list[Any]:
     return []
 
 
+_SELF_WINDOW_ALIASES = {
+    "yourself",
+    "ultron",
+    "hud",
+    "orb",
+    "hologram",
+    "your window",
+}
+
+
 def window_action(title_query: str, action: str = "focus") -> str:
     """Focus, minimize, maximize, restore, or close an open desktop window by title.
 
     Args:
-        title_query: Window title substring, 'current window', or 'file explorer'.
+        title_query: Window title substring, 'current window', 'yourself', or 'file explorer'.
         action: One of 'focus', 'minimize', 'maximize', 'restore', or 'close'.
 
     Returns:
@@ -807,7 +817,26 @@ def window_action(title_query: str, action: str = "focus") -> str:
     ):
         query = "settings"
 
-    if query in _CURRENT_WINDOW_ALIASES:
+    if query in _SELF_WINDOW_ALIASES:
+        matches = [
+            w for w in gw.getAllWindows() if w.title and w.title.strip().lower() == "ultron"
+        ]
+        if not matches and sys.platform == "win32":
+            hwnd = ctypes.windll.user32.FindWindowW(None, "Ultron")
+            if hwnd:
+                act_self = action.strip().lower()
+                if act_self == "minimize":
+                    ctypes.windll.user32.ShowWindow(int(hwnd), 6)  # SW_MINIMIZE
+                    return "Minimized 'Ultron'."
+                if act_self == "maximize":
+                    ctypes.windll.user32.ShowWindow(int(hwnd), 3)  # SW_MAXIMIZE
+                    return "Maximized 'Ultron'."
+                if act_self == "restore":
+                    ctypes.windll.user32.ShowWindow(int(hwnd), 9)  # SW_RESTORE
+                    return "Restored 'Ultron'."
+                _force_foreground_win32(int(hwnd))
+                return "Brought 'Ultron' to the foreground."
+    elif query in _CURRENT_WINDOW_ALIASES:
         top = _get_top_screen_window()
         matches = [top] if top is not None else []
     elif sys.platform == "win32" and _is_explorer_query(query):

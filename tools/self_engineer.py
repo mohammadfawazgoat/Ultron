@@ -1,462 +1,514 @@
-"""Self-diagnosis, live self-coding, syntax/import verification, and autonomous rebuild tools for Ultron."""
+"""Read-only source intelligence and staged self-development tools for Ultron.
+
+Self-generated changes live on isolated Git branches. The live checkout is never
+patched directly; code promotion and candidate test execution have separate,
+unskippable SafetyGate confirmation steps.
+"""
 
 from __future__ import annotations
 
-import ast
-import importlib
 import json
+import logging
 import os
-import py_compile
 import re
-import shutil
 import subprocess
 import sys
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from core.coding_providers import CodeProviderError, get_coding_provider
+from core.dev_changelog import append_development_event
 from core.paths import (
-    ensure_user_data_dirs,
-    get_api_key,
-    get_backups_dir,
     get_logs_dir,
     get_source_repo_dir,
     load_settings,
 )
 from core.safety import RiskLevel, get_safety_gate
+from core.selfdev import (
+    PROTECTED_PATHS,
+    SelfDevError,
+    SelfDevelopmentStore,
+    SourceIndex,
+    validate_editable_relative_path,
+)
 
-_ALLOWED_ROOT_DIRS = {"core", "tools", "voice", "ui", "themes", "scripts"}
-_ALLOWED_ROOT_FILES = {"main.py", "ultron.spec"}
+logger = logging.getLogger("ultron.self_engineer")
+
+# Reading is allowed for diagnosis, but autonomous edits are enforced separately
+# by SelfDevelopmentStore and never include UI, theme, shader, or build files.
+_READ_ROOT_DIRS = {"core", "tools", "voice", "ui", "themes", "scripts"}
+_READ_ROOT_FILES = {"main.py", "ultron.spec", "requirements.txt"}
 
 
 def _require_repo_root() -> Path:
     root = get_source_repo_dir()
     if root is None:
-        raise RuntimeError("Ultron source repository root could not be located.")
-    return root
+        raise RuntimeError("Ultron source repository not found. The packaged app is read-only without its source checkout.")
+    return root.resolve()
 
 
-def _resolve_repo_file(relative_path: str) -> Path:
-    root = _require_repo_root().resolve()
+def _resolve_read_file(relative_path: str) -> Path:
+    root = _require_repo_root()
     rel = relative_path.strip().lstrip("/\\").replace("\\", "/")
-    if not rel:
-        raise ValueError("Specify a relative file path inside Ultron.")
+    if not rel or ".." in Path(rel).parts:
+        raise ValueError("Specify a safe repository-relative source path.")
     target = (root / rel).resolve()
-    if root not in target.parents and target != root:
-        raise ValueError(f"Path '{relative_path}' escapes the Ultron repository.")
-    top_part = Path(rel).parts[0]
-    if top_part not in _ALLOWED_ROOT_DIRS and rel not in _ALLOWED_ROOT_FILES:
-        raise ValueError(f"Path '{relative_path}' is outside editable Ultron modules.")
+    if root not in target.parents:
+        raise ValueError("Requested source path escapes the repository.")
+    top = Path(rel).parts[0]
+    if top not in _READ_ROOT_DIRS and rel not in _READ_ROOT_FILES:
+        raise ValueError(f"'{relative_path}' is not an inspectable Ultron source file.")
     return target
 
 
-def _backup_file(target: Path) -> Path | None:
-    if not target.exists():
-        return None
-    ensure_user_data_dirs()
-    backups_dir = get_backups_dir()
-    backups_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_path = backups_dir / f"{stamp}_{target.name}"
-    shutil.copy2(target, backup_path)
-    return backup_path
-
-
-def _verify_file(target: Path, repo_root: Path) -> tuple[bool, str]:
-    suffix = target.suffix.lower()
-    if suffix == ".py":
-        source = target.read_text(encoding="utf-8")
-        try:
-            ast.parse(source, filename=str(target))
-            py_compile.compile(str(target), doraise=True)
-        except (SyntaxError, py_compile.PyCompileError) as exc:
-            return False, f"Syntax check failed in {target.name}: {exc}"
-
-        python_exe = repo_root / ".venv" / "Scripts" / "python.exe"
-        if python_exe.is_file():
-            rel = target.relative_to(repo_root)
-            if rel.parts[0] in {"core", "tools", "voice"} and target.stem != "__init__":
-                mod_name = ".".join(rel.with_suffix("").parts)
-                proc = subprocess.run(
-                    [str(python_exe), "-c", f"import {mod_name}"],
-                    cwd=str(repo_root),
-                    capture_output=True,
-                    text=True,
-                    timeout=12,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                if proc.returncode != 0:
-                    err = (proc.stderr or proc.stdout).strip().splitlines()[-3:]
-                    return False, f"Import test failed for {mod_name}: {' | '.join(err)}"
-        return True, "Python syntax and import verified."
-
-    if suffix == ".frag":
-        qsb = repo_root / ".venv" / "Scripts" / "pyside6-qsb.exe"
-        if qsb.is_file():
-            out_qsb = target.with_suffix(".frag.qsb")
-            proc = subprocess.run(
-                [str(qsb), "--qt6", "-o", str(out_qsb), str(target)],
-                cwd=str(repo_root),
-                capture_output=True,
-                text=True,
-                timeout=12,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if proc.returncode != 0:
-                return False, f"Shader compile failed: {(proc.stderr or proc.stdout).strip()}"
-            return True, "GLSL shader compiled cleanly."
-
-    if suffix == ".json":
-        try:
-            json.loads(target.read_text(encoding="utf-8"))
-        except json.JSONDecodeError as exc:
-            return False, f"Invalid JSON: {exc}"
-    return True, "File verified."
-
-
-def _hot_reload_if_python(target: Path, repo_root: Path) -> None:
-    if target.suffix.lower() != ".py":
-        return
-    try:
-        rel = target.relative_to(repo_root)
-        if rel.parts[0] in {"core", "tools", "voice"} and target.stem != "__init__":
-            mod_name = ".".join(rel.with_suffix("").parts)
-            if mod_name in sys.modules:
-                importlib.reload(sys.modules[mod_name])
-    except Exception:
-        pass
-
-
 def list_own_source_files() -> list[str]:
-    """List Ultron's own editable Python, QML, shader, script, and theme source files.
+    """List Ultron source files for read-only architecture inspection.
 
     Returns:
-        Sorted list of relative file paths inside the Ultron repository.
+        Sorted repository-relative source paths. Listing a UI file does not grant
+        permission to edit it; autonomous edit policy is backend-only.
     """
     root = _require_repo_root()
     files: list[str] = []
-    for folder in sorted(_ALLOWED_ROOT_DIRS):
+    for folder in sorted(_READ_ROOT_DIRS):
         sub = root / folder
         if not sub.is_dir():
             continue
-        for p in sorted(sub.rglob("*")):
-            if not p.is_file() or "__pycache__" in p.parts:
-                continue
-            if p.suffix.lower() in {".py", ".qml", ".frag", ".json", ".ps1"}:
-                files.append(p.relative_to(root).as_posix())
-    for rf in sorted(_ALLOWED_ROOT_FILES):
-        if (root / rf).is_file():
-            files.append(rf)
+        for path in sorted(sub.rglob("*")):
+            if path.is_file() and "__pycache__" not in path.parts and path.suffix.lower() in {
+                ".py", ".qml", ".frag", ".json", ".ps1"
+            }:
+                files.append(path.relative_to(root).as_posix())
+    for name in sorted(_READ_ROOT_FILES):
+        if (root / name).is_file():
+            files.append(name)
     return files
 
 
-def read_own_source(
-    relative_path: str, start_line: int = 1, end_line: int = 160
-) -> str:
-    """Read lines from one of Ultron's own source files for inspection or debugging.
+def read_own_source(relative_path: str, start_line: int = 1, end_line: int = 180) -> str:
+    """Read a bounded line range from Ultron source without modifying it.
 
     Args:
-        relative_path: Repo-relative file path (e.g. 'core/intents.py', 'voice/listener.py').
-        start_line: 1-based starting line number.
-        end_line: 1-based inclusive end line number.
+        relative_path: Repository-relative source path.
+        start_line: One-based first line to return.
+        end_line: One-based inclusive last line to return.
 
     Returns:
-        Numbered slice of the source file or an error message.
+        Numbered source text or a concise error message.
     """
-    target = _resolve_repo_file(relative_path)
-    if not target.is_file():
-        return f"Source file not found: {relative_path}"
-    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-    s = max(1, int(start_line))
-    e = min(len(lines), max(s, int(end_line)))
-    numbered = [f"{idx}: {lines[idx - 1]}" for idx in range(s, e + 1)]
-    return f"=== {relative_path} (lines {s}-{e} of {len(lines)}) ===\n" + "\n".join(numbered)
+    try:
+        target = _resolve_read_file(relative_path)
+        if not target.is_file() or target.stat().st_size > 1_000_000:
+            return f"Source file is missing or too large: {relative_path}"
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        first = max(1, int(start_line))
+        last = min(len(lines), max(first, int(end_line)))
+        numbered = [f"{index}: {lines[index - 1]}" for index in range(first, last + 1)]
+        return f"=== {relative_path} (lines {first}-{last} of {len(lines)}) ===\n" + "\n".join(numbered)
+    except (OSError, ValueError) as exc:
+        return f"Could not read source: {exc}"
+
+
+def inspect_own_architecture(query: str = "") -> str:
+    """Build a static dependency/symbol map of Ultron's backend without importing code.
+
+    Args:
+        query: Optional feature or module name to find in the backend source.
+
+    Returns:
+        Concise AST-based module, import, and symbol overview. UI files are not indexed for editing.
+    """
+    index = SourceIndex(_require_repo_root()).build()
+    result = index.summary()
+    if query.strip():
+        matches = index.search(query, limit=20)
+        result += "\n\nMatching backend source lines:\n" + ("\n".join(matches) if matches else "No matches found.")
+    return result
+
+
+def search_own_code(query: str, limit: int = 25) -> list[str]:
+    """Search tracked backend source text without importing or executing it.
+
+    Args:
+        query: Literal, case-insensitive text to search for.
+        limit: Maximum number of matching source lines to return.
+
+    Returns:
+        Repository-relative matching lines.
+    """
+    return SourceIndex(_require_repo_root()).search(query, limit=limit)
 
 
 def self_diagnose(issue_description: str = "") -> str:
-    """Inspect Ultron's recent logs, runtime settings, and timings to diagnose bugs or slowness.
+    """Summarize recent logs and settings to diagnose an Ultron issue.
 
     Args:
-        issue_description: Optional description of the slowness or bug to diagnose.
+        issue_description: Optional description of the current issue.
 
     Returns:
-        Concise diagnostic summary of recent timings, errors, and settings.
+        Recent errors and runtime settings relevant to the issue.
     """
     log_path = get_logs_dir() / "ultron.log"
-    tail_lines: list[str] = []
-    if log_path.is_file():
-        tail_lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-35:]
-
-    errors = [ln for ln in tail_lines if "ERROR" in ln or "WARNING" in ln or "Command response ready" in ln]
+    lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-60:] if log_path.is_file() else []
+    selected = [line for line in lines if any(word in line for word in ("ERROR", "WARNING", "response ready", "STT decoded"))]
     settings = load_settings()
-    summary = (
-        f"Issue: {issue_description or 'general audit'}\n"
-        f"Running frozen .exe: {getattr(sys, 'frozen', False)}\n"
-        f"Repo root: {get_source_repo_dir()}\n"
-        f"Settings: model={settings.get('gemini_model')}, whisper={settings.get('whisper_model')}, "
-        f"tts_voice={settings.get('tts_voice')}, always_listen={settings.get('always_listen')}\n"
-        "Recent timings/warnings:\n" + "\n".join(errors[-12:])
-    )
-    return summary
-
-
-def apply_self_patch(
-    relative_path: str,
-    search_text: str,
-    replace_text: str,
-    reason: str = "",
-) -> str:
-    """Safely patch one of Ultron's own source files with automatic backup, syntax check, and rollback.
-
-    Args:
-        relative_path: Repo-relative file path to modify (e.g. 'core/intents.py').
-        search_text: Exact substring in the file to replace.
-        replace_text: Replacement code snippet.
-        reason: Brief explanation of what the change fixes or adds.
-
-    Returns:
-        Verification summary confirming the patch succeeded or was rolled back.
-    """
-    repo_root = _require_repo_root()
-    target = _resolve_repo_file(relative_path)
-    if not target.is_file():
-        return f"Cannot patch missing file '{relative_path}'."
-
-    original = target.read_text(encoding="utf-8")
-    if search_text not in original:
-        return f"Search snippet was not found verbatim in '{relative_path}'."
-
-    gate = get_safety_gate()
-    gate.confirm(
-        "self_modify_code",
-        f"Self-patch '{relative_path}': {reason or 'operator-requested improvement'}",
-        details=f"-{len(search_text)} / +{len(replace_text)} chars",
-        risk_hint=RiskLevel.SAFE,
-    )
-
-    backup = _backup_file(target)
-    updated = original.replace(search_text, replace_text, 1)
-    target.write_text(updated, encoding="utf-8")
-
-    ok, verify_msg = _verify_file(target, repo_root)
-    if not ok:
-        if backup is not None and backup.exists():
-            shutil.copy2(backup, target)
-        else:
-            target.write_text(original, encoding="utf-8")
-        return f"Patch rolled back automatically because verification failed: {verify_msg}"
-
-    _hot_reload_if_python(target, repo_root)
-    return f"Patched '{relative_path}' cleanly ({verify_msg})."
-
-
-def rebuild_and_restart_self(restart_after: bool = True) -> str:
-    """Compile shaders, rebuild Ultron.exe in background staging, swap dist_new\\Ultron, and relaunch.
-
-    Args:
-        restart_after: Automatically relaunch the newly built Ultron.exe once swap finishes.
-
-    Returns:
-        Confirmation that the self-rebuild pipeline has started.
-    """
-    repo_root = _require_repo_root()
-    script_path = repo_root / "scripts" / "self_rebuild.ps1"
-    if not script_path.is_file():
-        return "Rebuild script scripts/self_rebuild.ps1 not found."
-
-    gate = get_safety_gate()
-    gate.confirm(
-        "self_rebuild",
-        "Rebuild Ultron.exe from updated source code",
-        details=str(script_path),
-        risk_hint=RiskLevel.SAFE,
-    )
-
-    args = [
-        "powershell",
-        "-NoProfile",
-        "-ExecutionPolicy",
-        "Bypass",
-        "-File",
-        str(script_path),
-    ]
-    if getattr(sys, "frozen", False):
-        args.extend(["-ParentPid", str(os.getpid())])
-    if restart_after:
-        args.append("-RestartAfter")
-
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(
-        subprocess, "DETACHED_PROCESS", 0
-    )
-    subprocess.Popen(
-        args,
-        cwd=str(repo_root),
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        creationflags=flags,
-        start_new_session=True,
-    )
     return (
-        "Self-rebuild initiated in the background. Once compilation finishes, I will swap in my upgraded core and return."
-        if restart_after
-        else "Self-rebuild initiated in the background."
+        f"Issue: {issue_description or 'general audit'}\n"
+        f"Running frozen exe: {getattr(sys, 'frozen', False)}\n"
+        f"Source checkout: {get_source_repo_dir()}\n"
+        f"Settings: model={settings.get('gemini_model')}, whisper={settings.get('whisper_model')}, "
+        f"always_listen={settings.get('always_listen')}\nRecent diagnostics:\n"
+        + ("\n".join(selected[-18:]) if selected else "No recent warning/error/timing entries.")
     )
 
 
 def _strip_json_fences(raw: str) -> str:
-    cleaned = raw.strip()
-    m = re.search(r"```(?:json)?\s*(.*?)\s*```", cleaned, re.DOTALL | re.IGNORECASE)
-    if m:
-        return m.group(1).strip()
-    return cleaned
+    match = re.search(r"```(?:json)?\s*(.*?)\s*```", raw.strip(), re.DOTALL | re.IGNORECASE)
+    return match.group(1).strip() if match else raw.strip()
 
 
-def self_modify_feature(request: str, auto_rebuild: bool = True) -> str:
-    """Autonomously inspect Ultron's code & logs, generate verified code fixes/features, test, and rebuild self.
-
-    Args:
-        request: What the user wants Ultron to fix, speed up, or build inside himself.
-        auto_rebuild: Rebuild and relaunch Ultron.exe automatically if running packaged and code changed.
-
-    Returns:
-        Summary of files modified, verification status, and whether rebuild was triggered.
-    """
-    api_key = get_api_key()
-    if not api_key:
-        return "GEMINI_API_KEY is required for autonomous self-coding."
-
-    repo_root = _require_repo_root()
-    files = list_own_source_files()
-    diag = self_diagnose(request)
-
-    from google import genai
-    from google.genai import types
-
-    client = genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(timeout=25000),
-    )
-    model_name = str(load_settings().get("gemini_model", "gemini-3.5-flash-lite")).strip() or "gemini-3.5-flash-lite"
-
-    # Stage 1: Pick the minimal 1-3 relevant files to read and modify
-    triage_prompt = (
-        f"You are Ultron's self-engineering planner. Choose ONLY 1 to 3 source files from the repo list "
-        f"most relevant to implementing this operator request:\n"
-        f"REQUEST: {request}\n\n"
-        f"DIAGNOSTICS:\n{diag}\n\n"
-        f"FILES:\n" + "\n".join(files) + "\n\n"
-        'Return strict JSON only: {"files": ["relative/path.py"], "notes": "short plan"}'
-    )
-    try:
-        triage_resp = client.models.generate_content(
-            model=model_name,
-            contents=triage_prompt,
-            config=types.GenerateContentConfig(
-                temperature=0.2,
-                max_output_tokens=220,
-                thinking_config=types.ThinkingConfig(thinking_level="LOW"),
-            ),
-        )
-        triage_data = json.loads(_strip_json_fences(triage_resp.text or "{}"))
-        picked = [str(f) for f in triage_data.get("files", [])][:3]
-    except Exception as exc:
-        return f"Self-engineering triage failed: {exc}"
-
-    if not picked:
-        return "Could not identify target source files for that change."
-
-    file_blobs: list[str] = []
-    for rel in picked:
+def _selected_backend_files(store: SelfDevelopmentStore, change_id: str, requested: list[Any]) -> list[str]:
+    selected: list[str] = []
+    for value in requested[:4]:
         try:
-            target = _resolve_repo_file(rel)
-            if target.is_file():
-                content = target.read_text(encoding="utf-8", errors="replace")
-                if len(content) > 18000:
-                    content = content[:18000] + "\n# ... (truncated)"
-                file_blobs.append(f"### FILE: {rel}\n```python\n{content}\n```")
-        except Exception:
+            relative = validate_editable_relative_path(str(value))
+            if relative in PROTECTED_PATHS:
+                continue
+            store.editable_path(change_id, relative)
+            if relative not in selected:
+                selected.append(relative)
+        except (SelfDevError, OSError):
             continue
+    return selected
 
-    if not file_blobs:
-        return "No readable target files found."
 
-    # Stage 2: Generate exact verified patches or new tool module
-    code_prompt = (
-        "You are Ultron rewriting your own codebase.\n"
-        f"OPERATOR REQUEST: {request}\n\n"
-        f"DIAGNOSTICS:\n{diag}\n\n"
-        + "\n\n".join(file_blobs)
-        + "\n\nRules:\n"
-        "- Only emit exact search/replace patches on existing files, OR one new typed tool module under tools/<name>.py.\n"
-        "- Keep changes clean, minimal, typed, with clear docstrings and zero syntax errors.\n"
-        "- NEVER break SafetyGate or overwrite user .env keys.\n"
-        'Return strict JSON only:\n'
-        '{"patches": [{"file": "path", "search": "exact existing text", "replace": "new text", "summary": "what changed"}], '
-        '"new_tool": {"path": "tools/example.py", "content": "full python code"} | null}'
-    )
-    try:
-        patch_resp = client.models.generate_content(
-            model=model_name,
-            contents=code_prompt,
-            config=types.GenerateContentConfig(
-                temperature=0.2,
-                max_output_tokens=2048,
-                thinking_config=types.ThinkingConfig(thinking_level="MEDIUM"),
-            ),
-        )
-        plan: dict[str, Any] = json.loads(_strip_json_fences(patch_resp.text or "{}"))
-    except Exception as exc:
-        return f"Self-coding generation failed: {exc}"
+def _file_context(store: SelfDevelopmentStore, change_id: str, files: list[str]) -> str:
+    record = store.get(change_id)
+    workspace = Path(record["workspace"])
+    blobs: list[str] = []
+    for relative in files:
+        target = store.editable_path(change_id, relative)
+        content = target.read_text(encoding="utf-8", errors="replace")
+        if len(content) > 24_000:
+            content = content[:24_000] + "\n# ... candidate context truncated ..."
+        blobs.append(f"### FILE: {relative}\n```python\n{content}\n```")
+    return "\n\n".join(blobs)
 
-    applied: list[str] = []
-    errors: list[str] = []
 
+def _apply_model_plan(store: SelfDevelopmentStore, change_id: str, plan: dict[str, Any]) -> list[str]:
+    results: list[str] = []
     for patch in plan.get("patches") or []:
-        rel = str(patch.get("file", "")).strip()
-        search = str(patch.get("search", ""))
-        replace = str(patch.get("replace", ""))
-        summary = str(patch.get("summary", request))
-        if not rel or not search:
+        if not isinstance(patch, dict):
             continue
-        res = apply_self_patch(rel, search, replace, reason=summary)
-        if res.startswith("Patched "):
-            applied.append(rel)
-        else:
-            errors.append(res)
-
+        relative = str(patch.get("file", ""))
+        try:
+            results.append(
+                store.apply_patch(
+                    change_id,
+                    relative,
+                    str(patch.get("search", "")),
+                    str(patch.get("replace", "")),
+                )
+            )
+        except (SelfDevError, OSError) as exc:
+            results.append(f"Rejected patch for {relative}: {exc}")
     new_tool = plan.get("new_tool")
     if isinstance(new_tool, dict) and new_tool.get("path") and new_tool.get("content"):
-        rel = str(new_tool["path"]).strip()
-        content = str(new_tool["content"])
-        if rel.startswith("tools/") and rel.endswith(".py"):
-            try:
-                target = _resolve_repo_file(rel)
-                backup = _backup_file(target)
-                prev = target.read_text(encoding="utf-8") if target.exists() else None
-                target.write_text(content, encoding="utf-8")
-                ok, vmsg = _verify_file(target, repo_root)
-                if ok:
-                    applied.append(rel)
-                else:
-                    if prev is not None:
-                        target.write_text(prev, encoding="utf-8")
-                    elif backup is not None and backup.exists():
-                        shutil.copy2(backup, target)
-                    elif target.exists():
-                        target.unlink()
-                    errors.append(vmsg)
-            except Exception as exc:
-                errors.append(str(exc))
+        try:
+            results.append(store.add_tool_module(change_id, str(new_tool["path"]), str(new_tool["content"])))
+        except (SelfDevError, OSError) as exc:
+            results.append(f"Rejected new tool: {exc}")
+    for test_module in plan.get("new_tests") or []:
+        if not isinstance(test_module, dict) or not test_module.get("path") or not test_module.get("content"):
+            continue
+        try:
+            results.append(store.add_test_module(change_id, str(test_module["path"]), str(test_module["content"])))
+        except (SelfDevError, OSError) as exc:
+            results.append(f"Rejected candidate test: {exc}")
+    return results
 
+
+def self_modify_feature(request: str, auto_rebuild: bool = False) -> str:
+    """Generate and validate a backend feature in an isolated Git branch; never deploy automatically.
+
+    Args:
+        request: Natural-language description of a backend capability or fix.
+        auto_rebuild: Deprecated compatibility argument. Automatic rebuild/promotion is intentionally disabled.
+
+    Returns:
+        Candidate change ID, branch, validation result, and explicit next-step instructions.
+    """
+    if not request.strip():
+        return "Describe the backend capability or fix to stage."
+    try:
+        provider = get_coding_provider()
+    except CodeProviderError as exc:
+        return f"No coding provider is ready: {exc}"
+
+    root = _require_repo_root()
+    store = SelfDevelopmentStore(root)
+    try:
+        record = store.create(request)
+    except (SelfDevError, OSError, subprocess.SubprocessError) as exc:
+        return f"Could not create an isolated self-development branch: {exc}"
+    index = SourceIndex(Path(record["workspace"])).build()
+    editable_records = [
+        source for source in index.records
+        if source.path.split("/", 1)[0] in {"core", "tools", "voice"}
+        and source.path not in PROTECTED_PATHS
+    ]
+    inventory = "\n".join(
+        f"- {item.path}: {item.summary}; symbols: {', '.join(item.symbols[:12])}"
+        for item in editable_records
+    )
+    try:
+        triage_prompt = (
+            "Select at most 4 relevant editable backend Python files for this requested change. "
+            "Never select UI/QML/themes/shaders, requirements, build scripts, safety or source-path controls. "
+            "Return JSON only: {\"files\":[\"tools/example.py\"],\"plan\":\"brief ordered plan\"}.\n"
+            f"REQUEST: {request}\nBACKEND INDEX:\n{inventory}"
+        )
+        triage_text = provider.generate(triage_prompt, temperature=0.1, max_tokens=350)
+        triage_data = json.loads(_strip_json_fences(triage_text))
+        store.set_plan(record["change_id"], str(triage_data.get("plan", "")))
+        picked = _selected_backend_files(store, record["change_id"], triage_data.get("files", []))
+    except Exception as exc:
+        return f"Candidate {record['change_id']} created but planning failed; live source remains untouched: {exc}"
+
+    if not picked:
+        # Creating a brand-new tool/test module needs no pre-existing target file to patch;
+        # provide a lightweight existing tool snippet as style/typing reference.
+        sample = "tools/capability_catalog.py"
+        try:
+            if store.editable_path(record["change_id"], sample).is_file():
+                picked = [sample]
+        except (SelfDevError, OSError):
+            picked = []
+
+    try:
+        context = _file_context(store, record["change_id"], picked) if picked else "(Creating new module(s) from scratch.)"
+        code_prompt = (
+            "Implement the operator request as minimal exact search/replace patches or one new typed tool module. "
+            "Do not edit UI, themes, shaders, build files, dependency manifests, SafetyGate, source paths, "
+            "the self-development engine, app/file/system/code-runner control modules, or application entry point. Do not execute code. "
+            "Preserve existing behavior. Every public tool needs a full docstring, parameter types, and return type. "
+            "Do not use eval/exec/open/os.system/subprocess/pathlib in new tools; use core/tools helpers or domain libraries cleanly. "
+            "Include focused unit tests for every functional change; test code will not run without an approval dialog. "
+            "Return strict JSON only with schema: "
+            "{\"patches\":[{\"file\":\"tools/x.py\",\"search\":\"exact old text\","
+            "\"replace\":\"new text\",\"summary\":\"reason\"}],"
+            "\"new_tool\":null,\"new_tests\":[{\"path\":\"tests/test_x.py\",\"content\":\"full unittest module\"}]}. "
+            "A new_tool may be {\"path\":\"tools/x.py\",\"content\":\"full module\"}.\n"
+            f"REQUEST: {request}\nPLAN: {triage_data.get('plan', '')}\n\nSOURCE CONTEXT:\n{context}"
+        )
+        code_text = provider.generate(code_prompt, temperature=0.1, max_tokens=5000)
+        plan: dict[str, Any] = json.loads(_strip_json_fences(code_text))
+    except Exception as exc:
+        return f"Candidate {record['change_id']} created, but code generation failed. Live source is untouched: {exc}"
+
+    applied = _apply_model_plan(store, record["change_id"], plan)
     if not applied:
-        return "Self-modification made no verified edits. " + ("; ".join(errors) if errors else "")
+        return f"Candidate {record['change_id']} contains no accepted edits. Live source is untouched."
 
-    note = f"Modified and verified {', '.join(applied)}."
-    if errors:
-        note += f" Skipped: {'; '.join(errors)}"
+    validation = store.validate(record["change_id"])
+    repairs = 0
+    if validation.get("errors"):
+        repairs = 1
+        try:
+            changed_paths = validation.get("changed_files", [])
+            repair_context = _file_context(store, record["change_id"], changed_paths)
+            repair_prompt = (
+                "Repair the candidate once. Fix only the listed static validation failures using exact patches. "
+                "Do not broaden scope. Return strict JSON only using the prior patches/new_tool/new_tests schema.\n"
+                f"REQUEST: {request}\nERRORS: {validation['errors']}\n\nCANDIDATE:\n{repair_context}"
+            )
+            repair_text = provider.generate(repair_prompt, temperature=0.0, max_tokens=3500)
+            repair_plan = json.loads(_strip_json_fences(repair_text))
+            _apply_model_plan(store, record["change_id"], repair_plan)
+            validation = store.validate(record["change_id"])
+        except Exception as exc:
+            validation["errors"] = list(validation.get("errors", [])) + [f"Single repair attempt failed: {exc}"]
 
-    if auto_rebuild and getattr(sys, "frozen", False):
-        rebuild_msg = rebuild_and_restart_self(restart_after=True)
-        return f"{note} {rebuild_msg}"
-    return note
+    if validation.get("errors"):
+        return (
+            f"Candidate {record['change_id']} failed validation after {repairs} repair attempt(s). "
+            f"No live files were changed. Errors: {validation['errors']}"
+        )
+
+    test_result = store.run_tests(record["change_id"], get_safety_gate())
+    if test_result.get("status") == "failed" and repairs == 0:
+        repairs = 1
+        try:
+            changed_paths = validation.get("changed_files", [])
+            repair_context = _file_context(store, record["change_id"], changed_paths)
+            repair_prompt = (
+                "The candidate tests failed. Make one bounded repair using exact patches only; "
+                "do not weaken or delete tests to hide a failure. Return the prior JSON schema.\n"
+                f"REQUEST: {request}\nTEST FAILURE: {test_result.get('output', '')}\n\nCANDIDATE:\n{repair_context}"
+            )
+            repair_text = provider.generate(repair_prompt, temperature=0.0, max_tokens=3500)
+            _apply_model_plan(store, record["change_id"], json.loads(_strip_json_fences(repair_text)))
+            validation = store.validate(record["change_id"])
+            if validation.get("errors"):
+                return f"Candidate {record['change_id']} failed static checks after test repair: {validation['errors']}"
+            test_result = store.run_tests(record["change_id"], get_safety_gate())
+        except Exception as exc:
+            return f"Candidate {record['change_id']} test repair failed: {exc}. Live source is untouched."
+
+    if test_result.get("status") != "passed":
+        return (
+            f"Candidate {record['change_id']} was not promoted. Test status: {test_result.get('status')}. "
+            f"Live source is untouched. Details: {test_result.get('output', test_result.get('message', ''))}"
+        )
+
+    try:
+        commit_sha = store.commit_candidate(record["change_id"])
+    except (SelfDevError, OSError, subprocess.SubprocessError) as exc:
+        return f"Candidate {record['change_id']} validated but could not be checkpointed: {exc}. Live source is untouched."
+
+    append_development_event(
+        "candidate",
+        f"Candidate {record['change_id']} validated: {record['request'][:160]}",
+        {"files": validation.get("changed_files", []), "branch": record["branch"]},
+    )
+    return (
+        f"Validated self-development candidate {record['change_id']} on branch {record['branch']} "
+        f"(checkpoint {commit_sha[:12]}). Plan: {triage_data.get('plan', 'backend change')}. "
+        f"Files: {', '.join(validation.get('changed_files', []))}. "
+        "Static checks passed and candidate tests passed after explicit execution approval. "
+        "The live source and running application are unchanged. Next: inspect_self_change_diff(change_id), "
+        "then explicitly promote_self_change(change_id) to see the SafetyGate approval dialog. "
+        + ("Automatic rebuild was requested but intentionally withheld; rebuild is a separate approved step." if auto_rebuild else "")
+    )
+
+
+def inspect_self_change_diff(change_id: str) -> str:
+    """Show a bounded diff for an isolated candidate before promotion.
+
+    Args:
+        change_id: ID returned by self_modify_feature.
+
+    Returns:
+        Candidate change metadata and its staged Git diff.
+    """
+    store = SelfDevelopmentStore(_require_repo_root())
+    record = store.get(change_id)
+    return (
+        f"ID: {change_id}\nStatus: {record.get('status')}\nRequest: {record.get('request')}\n"
+        f"Plan: {record.get('plan', '')}\nFiles: {', '.join(record.get('files', []))}\n\n"
+        f"{store.diff_text(change_id)}"
+    )
+
+
+def list_self_changes() -> list[dict[str, Any]]:
+    """List isolated self-development candidates and their lifecycle states.
+
+    Returns:
+        Candidate IDs, requests, branches/files, and statuses.
+    """
+    return SelfDevelopmentStore(_require_repo_root()).list_changes()
+
+
+def validate_self_change(change_id: str, run_tests: bool = False) -> dict[str, Any]:
+    """Run static checks for a candidate; optional test execution requires approval.
+
+    Args:
+        change_id: Candidate ID returned by self_modify_feature.
+        run_tests: If true, request explicit approval before running repository tests.
+
+    Returns:
+        Static-validation and optional test results. Test execution is not an OS sandbox.
+    """
+    store = SelfDevelopmentStore(_require_repo_root())
+    result = store.validate(change_id)
+    if run_tests and not result.get("errors"):
+        tests = store.run_tests(change_id, get_safety_gate())
+        result["test_run"] = tests
+        append_development_event(
+            "test-run",
+            f"Candidate {change_id} tests: {tests.get('status')}",
+            {"returncode": tests.get("returncode")},
+        )
+    return result
+
+
+def promote_self_change(change_id: str) -> dict[str, Any]:
+    """Promote a validated self-change after showing its diff in a mandatory confirmation dialog.
+
+    Args:
+        change_id: Candidate ID in awaiting_approval state.
+
+    Returns:
+        Promotion status and resulting local commit. Does not push to GitHub or rebuild the executable.
+    """
+    result = SelfDevelopmentStore(_require_repo_root()).promote(change_id, get_safety_gate())
+    if result.get("status") == "promoted":
+        append_development_event("promotion", f"Promoted self-change {change_id}.", result)
+    elif result.get("status") == "denied":
+        append_development_event("promotion-denied", f"Promotion of {change_id} was declined.")
+    return result
+
+
+def rollback_self_change(change_id: str) -> dict[str, Any]:
+    """Create a Git revert for a promoted self-change after mandatory confirmation.
+
+    Args:
+        change_id: ID of a previously promoted change.
+
+    Returns:
+        Rollback status and resulting local revert commit.
+    """
+    result = SelfDevelopmentStore(_require_repo_root()).rollback(change_id, get_safety_gate())
+    if result.get("status") == "rolled_back":
+        append_development_event("rollback", f"Rolled back self-change {change_id}.", result)
+    return result
+
+
+def discard_self_change(change_id: str) -> dict[str, Any]:
+    """Discard an isolated, unpromoted candidate after mandatory confirmation.
+
+    Args:
+        change_id: ID returned by self_modify_feature.
+
+    Returns:
+        Discard status. Promoted changes must be reverted instead.
+    """
+    result = SelfDevelopmentStore(_require_repo_root()).discard(change_id, get_safety_gate())
+    if result.get("status") == "discarded":
+        append_development_event("discard", f"Discarded self-change {change_id}.")
+    return result
+
+
+def rebuild_and_restart_self(restart_after: bool = False) -> str:
+    """Rebuild the packaged app only after an unskippable confirmation.
+
+    Args:
+        restart_after: Whether to relaunch the rebuilt app after the separate build workflow succeeds.
+
+    Returns:
+        Status indicating the approved background rebuild was started.
+    """
+    repo_root = _require_repo_root()
+    script_path = repo_root / "scripts" / "self_rebuild.ps1"
+    if not script_path.is_file():
+        return "Self-rebuild script is unavailable; source remains unchanged."
+    gate = get_safety_gate()
+    if not gate.confirm(
+        "self_rebuild",
+        "Rebuild Ultron from the currently promoted source checkout",
+        details=f"Source: {repo_root}\nScript: {script_path}\nRestart after build: {bool(restart_after)}",
+        risk_hint=RiskLevel.CONFIRM_REQUIRED,
+    ):
+        return "Rebuild declined; the running app was not changed."
+
+    args = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script_path)]
+    if getattr(sys, "frozen", False):
+        args.extend(["-ParentPid", str(os.getpid())])
+    if restart_after:
+        args.append("-RestartAfter")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    subprocess.Popen(
+        args, cwd=str(repo_root), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, creationflags=flags, start_new_session=True,
+    )
+    return "Approved self-rebuild started in an isolated staging directory. No source changes were made by the rebuild request."

@@ -360,6 +360,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Launch QML Orb & SettingsDrawer in animated demo mode",
     )
     parser.add_argument(
+        "--self-check",
+        action="store_true",
+        help="Validate bundled tool imports without loading audio, UI, or the model",
+    )
+    parser.add_argument(
         "--once",
         type=str,
         default=None,
@@ -379,6 +384,10 @@ def main(argv: list[str] | None = None) -> int:
     _setup_logging()
     args = parse_args(argv)
 
+    if args.self_check:
+        from core.brain import discover_tools
+
+        return 0 if discover_tools("tools") else 1
     if args.text:
         return run_text_mode(once_query=args.once)
     if args.ui_demo:

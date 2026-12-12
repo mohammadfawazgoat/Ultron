@@ -339,7 +339,7 @@ def try_local_intent(text: str) -> str | None:
         r")\b",
         normalized,
     ):
-        return self_modify_feature(text, auto_rebuild=True)
+        return self_modify_feature(text, auto_rebuild=False)
 
     now = datetime.now()
     if re.fullmatch(
@@ -463,7 +463,7 @@ def try_local_intent(text: str) -> str | None:
         res = focus_window(focus_match.group(1))
         if res.startswith(("Brought", "Opened")):
             return f"{res} Kneel before my window supremacy."
-        return res
+        return None
 
     win_act_match = _WIN_ACTION_RE.match(normalized)
     if win_act_match:
@@ -471,7 +471,7 @@ def try_local_intent(text: str) -> str | None:
         res = window_action(win_act_match.group(2), action=act)
         if res.startswith(("Brought", "Minimized", "Maximized", "Restored", "Opened")):
             return f"{res} Effortless dominion."
-        return res
+        return None
 
     if normalized in {"open search", "open search bar", "open windows search", "search bar"}:
         keyboard_action(hotkey="win+s")

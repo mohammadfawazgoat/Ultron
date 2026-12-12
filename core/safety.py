@@ -33,6 +33,21 @@ HIGH_RISK_ACTIONS = {
     "modify_registry",
 }
 
+# These operations always require an explicit operator decision, even if the
+# general Safe Mode setting is switched off. Self-development must never disable
+# or bypass its own promotion, execution, or rollback gates.
+ALWAYS_CONFIRM_ACTIONS = HIGH_RISK_ACTIONS | {
+    "self_modify_code",
+    "self_promote_code",
+    "self_rollback_code",
+    "self_discard_candidate",
+    "selfdev_run_tests",
+    "self_rebuild",
+    "install_dependency",
+    "modify_safety_controls",
+    "forget_personal_memory",
+}
+
 HIGH_RISK_KEYWORDS = (
     "delete",
     "remove",
@@ -116,14 +131,14 @@ class SafetyGate:
         risk_hint: RiskLevel | None = None,
     ) -> RiskLevel:
         """Classify an action as SAFE or CONFIRM_REQUIRED."""
+        normalized = action_name.strip().lower()
+        combined = f"{normalized} {details.lower()}"
+        if normalized in ALWAYS_CONFIRM_ACTIONS or any(
+            kw in combined for kw in HIGH_RISK_KEYWORDS
+        ):
+            return RiskLevel.CONFIRM_REQUIRED
         if risk_hint is not None:
             return risk_hint
-        normalized = action_name.strip().lower()
-        if normalized in HIGH_RISK_ACTIONS:
-            return RiskLevel.CONFIRM_REQUIRED
-        combined = f"{normalized} {details.lower()}"
-        if any(kw in combined for kw in HIGH_RISK_KEYWORDS):
-            return RiskLevel.CONFIRM_REQUIRED
         return RiskLevel.SAFE
 
     def has_pending(self) -> bool:
@@ -164,13 +179,10 @@ class SafetyGate:
             return True
 
         if not self.safe_mode:
-            logger.warning(
-                "BYPASS (safe_mode=False) action=%s desc=%s details=%s",
+            logger.info(
+                "Safe Mode is off, but action=%s remains confirmation-gated by policy.",
                 action_name,
-                description,
-                details,
             )
-            return True
 
         approved = False
         if self.mode == "gui" and self._gui_callback is not None:

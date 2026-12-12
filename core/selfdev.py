@@ -1,0 +1,751 @@
+"""Isolated, auditable self-development primitives for Ultron.
+
+Generated code is written to a Git worktree, never directly to the running
+checkout. Promotion is a separate, confirmation-gated operation.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from core.paths import get_selfdev_dir
+
+EDITABLE_ROOTS = frozenset({"core", "tools", "voice", "tests"})
+PROTECTED_PATHS = frozenset(
+    {
+        "core/safety.py",
+        "core/paths.py",
+        "core/selfdev.py",
+        "core/coding_providers.py",
+        "core/dev_changelog.py",
+        "core/improvement.py",
+        "tools/self_engineer.py",
+        "tools/dependency_manager.py",
+        "tools/code_runner.py",
+        "tools/file_ops.py",
+        "tools/app_control.py",
+        "tools/system_ops.py",
+        "main.py",
+        "requirements.txt",
+        "scripts/self_rebuild.ps1",
+    }
+)
+NEW_TOOL_ALLOWED_IMPORTS = frozenset(
+    {
+        "__future__", "typing", "collections", "dataclasses", "datetime", "json",
+        "math", "re", "statistics", "enum", "time", "decimal", "functools",
+        "itertools", "logging", "csv", "io", "urllib", "sqlite3",
+        "html", "xml", "hashlib", "base64", "uuid", "random", "string",
+        "textwrap", "difflib", "psutil", "pydantic", "numpy", "PIL",
+        "httpx", "requests", "bs4", "openpyxl", "pandas", "pptx", "docx",
+        "pypdf", "fitz", "yt_dlp", "playwright", "core", "tools",
+    }
+)
+NEW_TOOL_FORBIDDEN_CALLS = frozenset(
+    {"eval", "exec", "__import__", "open", "system", "popen", "startfile", "unlink", "rmdir", "remove"}
+)
+MAX_SOURCE_BYTES = 160_000
+_CHANGE_ID_RE = re.compile(r"^[a-f0-9]{12}$")
+
+
+class SelfDevError(RuntimeError):
+    """Raised when a self-development operation violates its safety contract."""
+
+
+@dataclass(frozen=True)
+class SourceRecord:
+    path: str
+    summary: str
+    imports: tuple[str, ...]
+    symbols: tuple[str, ...]
+    line_count: int
+
+
+class SourceIndex:
+    """Static source index for backend files; it never imports project modules."""
+
+    def __init__(self, repo_root: Path) -> None:
+        self.repo_root = repo_root.resolve()
+        self.records: list[SourceRecord] = []
+        self.parse_errors: list[str] = []
+
+    def build(self) -> "SourceIndex":
+        paths = _tracked_backend_python_files(self.repo_root)
+        records: list[SourceRecord] = []
+        errors: list[str] = []
+        for path in paths:
+            try:
+                source = path.read_text(encoding="utf-8")
+                tree = ast.parse(source, filename=str(path))
+                module_doc = ast.get_docstring(tree) or ""
+                imports: set[str] = set()
+                symbols: list[str] = []
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import):
+                        imports.update(alias.name for alias in node.names)
+                    elif isinstance(node, ast.ImportFrom):
+                        if node.module:
+                            imports.add("." * node.level + node.module)
+                        elif node.level:
+                            imports.add("." * node.level)
+                for node in tree.body:
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        symbols.append(f"{node.name}@{node.lineno}")
+                records.append(
+                    SourceRecord(
+                        path=path.relative_to(self.repo_root).as_posix(),
+                        summary=(module_doc.splitlines()[0] if module_doc else ""),
+                        imports=tuple(sorted(imports)),
+                        symbols=tuple(symbols),
+                        line_count=len(source.splitlines()),
+                    )
+                )
+            except (OSError, UnicodeError, SyntaxError) as exc:
+                errors.append(f"{path.relative_to(self.repo_root).as_posix()}: {exc}")
+        self.records = records
+        self.parse_errors = errors
+        return self
+
+    def summary(self, limit: int = 120) -> str:
+        if not self.records:
+            self.build()
+        lines = ["Ultron backend source map (static AST scan; no modules imported):"]
+        for record in self.records[: max(1, min(300, limit))]:
+            lines.append(f"- {record.path} ({record.line_count} lines): {record.summary}")
+            if record.symbols:
+                lines.append("  symbols: " + ", ".join(record.symbols[:24]))
+            project_imports = [
+                item for item in record.imports
+                if item.split(".", 1)[0] in {"core", "tools", "voice"}
+            ]
+            if project_imports:
+                lines.append("  project imports: " + ", ".join(project_imports[:16]))
+        if self.parse_errors:
+            lines.append("Parse warnings: " + " | ".join(self.parse_errors[:8]))
+        return "\n".join(lines)
+
+    def search(self, query: str, limit: int = 30) -> list[str]:
+        needle = query.strip().casefold()
+        if not needle:
+            return []
+        results: list[str] = []
+        for path in _tracked_backend_python_files(self.repo_root):
+            try:
+                for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                    if needle in line.casefold():
+                        results.append(
+                            f"{path.relative_to(self.repo_root).as_posix()}:{number}: {line.strip()[:240]}"
+                        )
+                        if len(results) >= max(1, min(100, limit)):
+                            return results
+            except (OSError, UnicodeError):
+                continue
+        return results
+
+
+class SelfDevelopmentStore:
+    """Owns isolated Git worktrees and validated self-change lifecycle records."""
+
+    def __init__(self, repo_root: Path, data_root: Path | None = None) -> None:
+        self.repo_root = repo_root.resolve()
+        self.data_root = (data_root or get_selfdev_dir()).resolve()
+        self.worktrees_dir = self.data_root / "worktrees"
+        self.changes_dir = self.data_root / "changes"
+
+    def _hooks_dir(self) -> Path:
+        path = self.data_root / "disabled-git-hooks"
+        path.mkdir(parents=True, exist_ok=True)
+        return path.resolve()
+
+    @staticmethod
+    def _git(root: Path, *args: str, timeout: int = 60) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(root),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[-2000:]
+            raise SelfDevError(f"git {' '.join(args[:3])} failed: {detail}")
+        return proc.stdout.strip()
+
+    def _record_path(self, change_id: str) -> Path:
+        if not _CHANGE_ID_RE.fullmatch(change_id):
+            raise SelfDevError("Invalid self-change ID.")
+        return self.changes_dir / f"{change_id}.json"
+
+    def _save(self, record: dict[str, Any]) -> None:
+        self.changes_dir.mkdir(parents=True, exist_ok=True)
+        dest = self._record_path(str(record["change_id"]))
+        temp = dest.with_suffix(".json.tmp")
+        temp.write_text(json.dumps(record, indent=2), encoding="utf-8")
+        os.replace(temp, dest)
+
+    def get(self, change_id: str) -> dict[str, Any]:
+        path = self._record_path(change_id)
+        if not path.is_file():
+            raise SelfDevError(f"Self-change '{change_id}' was not found.")
+        record = json.loads(path.read_text(encoding="utf-8"))
+        workspace = Path(record["workspace"]).resolve()
+        if self.worktrees_dir.resolve() not in workspace.parents:
+            raise SelfDevError("Stored workspace escaped the self-development directory.")
+        return record
+
+    def list_changes(self) -> list[dict[str, Any]]:
+        self.changes_dir.mkdir(parents=True, exist_ok=True)
+        items: list[dict[str, Any]] = []
+        for path in sorted(self.changes_dir.glob("*.json"), reverse=True):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+                items.append(
+                    {
+                        "change_id": record.get("change_id", path.stem),
+                        "request": record.get("request", ""),
+                        "plan": record.get("plan", ""),
+                        "status": record.get("status", "unknown"),
+                        "created_at": record.get("created_at", ""),
+                        "files": record.get("files", []),
+                    }
+                )
+            except (OSError, json.JSONDecodeError):
+                continue
+        return items[:50]
+
+    def create(self, request: str) -> dict[str, Any]:
+        if not (self.repo_root / ".git").exists() and not (self.repo_root / ".git").is_file():
+            raise SelfDevError("Self-development requires a Git checkout; packaged-only installs are read-only.")
+        top = Path(self._git(self.repo_root, "rev-parse", "--show-toplevel")).resolve()
+        if top != self.repo_root:
+            raise SelfDevError("Resolved source path is not the Git repository root.")
+        dirty = self._git(self.repo_root, "status", "--porcelain")
+        if dirty:
+            raise SelfDevError(
+                "The source checkout has uncommitted changes. Commit or stash them before staging a self-change."
+            )
+
+        base_sha = self._git(self.repo_root, "rev-parse", "HEAD")
+        change_id = uuid.uuid4().hex[:12]
+        branch = f"ultron/selfdev-{change_id}"
+        workspace = (self.worktrees_dir / change_id).resolve()
+        self.worktrees_dir.mkdir(parents=True, exist_ok=True)
+        self._git(
+            self.repo_root,
+            "-c",
+            f"core.hooksPath={self._hooks_dir()}",
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            str(workspace),
+            base_sha,
+            timeout=120,
+        )
+        record: dict[str, Any] = {
+            "change_id": change_id,
+            "request": request.strip(),
+            "plan": "",
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "status": "draft",
+            "base_sha": base_sha,
+            "branch": branch,
+            "workspace": str(workspace),
+            "files": [],
+            "validation": None,
+            "commit_sha": None,
+            "promoted_sha": None,
+            "rollback_sha": None,
+        }
+        self._save(record)
+        return record
+
+    def set_plan(self, change_id: str, plan: str) -> None:
+        """Persist a concise AI-generated requirement breakdown for the candidate."""
+        record = self.get(change_id)
+        record["plan"] = plan.strip()[:4000]
+        self._save(record)
+
+    def editable_path(
+        self,
+        change_id: str,
+        relative_path: str,
+        allow_new_tool: bool = False,
+        allow_new_test: bool = False,
+    ) -> Path:
+        record = self.get(change_id)
+        rel = relative_path.replace("\\", "/").strip().lstrip("/")
+        if not rel or ".." in Path(rel).parts:
+            raise SelfDevError("Use a safe repository-relative source path.")
+        parts = Path(rel).parts
+        if not parts or parts[0] not in EDITABLE_ROOTS:
+            raise SelfDevError("Self-development is limited to backend core/, tools/, voice/, and tests/ files. UI, themes, and build files are read-only.")
+        if rel in PROTECTED_PATHS:
+            raise SelfDevError(f"'{rel}' is safety-critical and cannot be self-modified.")
+        if len(parts) != 2 or not rel.endswith(".py"):
+            raise SelfDevError("Self-development edits only top-level backend Python modules.")
+        target = (Path(record["workspace"]) / rel).resolve()
+        workspace = Path(record["workspace"]).resolve()
+        if workspace not in target.parents:
+            raise SelfDevError("Target path escapes the isolated worktree.")
+        if target.is_symlink():
+            raise SelfDevError("Symlink edits are not allowed.")
+        can_create_tool = allow_new_tool and parts[0] == "tools"
+        can_create_test = allow_new_test and parts[0] == "tests"
+        if not target.exists() and not (can_create_tool or can_create_test):
+            raise SelfDevError("New files are limited to typed modules under tools/ or tests under tests/.")
+        return target
+
+    def apply_patch(self, change_id: str, relative_path: str, search: str, replace: str) -> str:
+        record = self.get(change_id)
+        if record.get("status") not in {"draft", "staged", "failed"}:
+            raise SelfDevError("This change is no longer editable.")
+        target = self.editable_path(change_id, relative_path)
+        if not target.is_file():
+            raise SelfDevError(f"Candidate file '{relative_path}' does not exist in the isolated worktree.")
+        if target.stat().st_size > MAX_SOURCE_BYTES:
+            raise SelfDevError("Candidate file is too large to patch safely.")
+        source = target.read_text(encoding="utf-8")
+        count = source.count(search)
+        if not search or count != 1:
+            raise SelfDevError(f"Expected exactly one matching patch anchor; found {count}.")
+        updated = source.replace(search, replace, 1)
+        target.write_text(updated, encoding="utf-8")
+        rel = Path(relative_path).as_posix()
+        files = sorted(set(record.get("files", [])) | {rel})
+        record.update(status="draft", files=files, validation=None, commit_sha=None)
+        self._save(record)
+        return f"Staged isolated change to {rel}; live source is untouched."
+
+    def add_tool_module(self, change_id: str, relative_path: str, content: str) -> str:
+        record = self.get(change_id)
+        if record.get("status") not in {"draft", "staged", "failed"}:
+            raise SelfDevError("This change is no longer editable.")
+        target = self.editable_path(change_id, relative_path, allow_new_tool=True)
+        if target.exists():
+            raise SelfDevError("New tool module already exists in the candidate branch; use a patch instead.")
+        if len(content.encode("utf-8")) > MAX_SOURCE_BYTES:
+            raise SelfDevError("New tool module exceeds the source size limit.")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        rel = Path(relative_path).as_posix()
+        record.update(status="draft", files=sorted(set(record.get("files", [])) | {rel}), validation=None, commit_sha=None)
+        self._save(record)
+        return f"Created isolated backend tool {rel}; live source is untouched."
+
+    def add_test_module(self, change_id: str, relative_path: str, content: str) -> str:
+        """Add a candidate unit-test module; it only executes later after explicit approval."""
+        record = self.get(change_id)
+        if record.get("status") not in {"draft", "staged", "failed"}:
+            raise SelfDevError("This change is no longer editable.")
+        target = self.editable_path(change_id, relative_path, allow_new_test=True)
+        if Path(relative_path).parts[0] != "tests" or target.exists():
+            raise SelfDevError("New test files must be unique modules under tests/.")
+        if len(content.encode("utf-8")) > MAX_SOURCE_BYTES:
+            raise SelfDevError("Candidate test module exceeds the source size limit.")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        rel = Path(relative_path).as_posix()
+        record.update(status="draft", files=sorted(set(record.get("files", [])) | {rel}), validation=None, commit_sha=None)
+        self._save(record)
+        return f"Added candidate test module {rel}; it will not execute without explicit test approval."
+
+    def _changed_paths(self, record: dict[str, Any]) -> list[str]:
+        workspace = Path(record["workspace"])
+        tracked = self._git(workspace, "diff", "--name-only", record["base_sha"]).splitlines()
+        untracked = self._git(workspace, "ls-files", "--others", "--exclude-standard").splitlines()
+        return sorted(set(path.replace("\\", "/") for path in tracked + untracked if path.strip()))
+
+    @staticmethod
+    def _validate_new_tool_imports(tree: ast.AST) -> list[str]:
+        """Apply a conservative static policy before a new tool can be proposed."""
+        errors: list[str] = []
+        imported_roots: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                imported_roots.update(alias.name.split(".", 1)[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                imported_roots.add(node.module.split(".", 1)[0])
+            elif isinstance(node, ast.Call):
+                called = node.func.id if isinstance(node.func, ast.Name) else (
+                    node.func.attr.lower() if isinstance(node.func, ast.Attribute) else ""
+                )
+                if called in NEW_TOOL_FORBIDDEN_CALLS or called in {
+                    "write_text", "write_bytes", "unlink", "rmdir", "terminate", "kill",
+                    "popen", "run", "set_safe_mode", "set_mode", "set_gui_callback",
+                    "set_cli_callback", "resolve_confirmation", "resolve_latest",
+                    "getattr", "setattr", "__setattr__", "__getattribute__", "globals", "locals", "vars", "compile",
+                }:
+                    errors.append(f"new tools cannot call privileged operation '{called}' directly")
+            elif isinstance(node, ast.Attribute) and node.attr in {
+                "__dict__", "__globals__", "__builtins__", "safe_mode", "_gui_callback",
+                "_cli_callback", "_pending", "_default_gate", "_lock",
+            }:
+                errors.append(f"new tools cannot access safety-control attribute '{node.attr}'")
+
+        unknown = sorted(imported_roots - NEW_TOOL_ALLOWED_IMPORTS)
+        if unknown:
+            errors.append(
+                "new tools may import only approved stdlib/core/tools modules; disallowed: "
+                + ", ".join(unknown)
+            )
+
+        for statement in getattr(tree, "body", []):
+            if isinstance(statement, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef)):
+                if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if statement.decorator_list:
+                        errors.append(f"function '{statement.name}' cannot use module-load decorators")
+                    defaults = list(statement.args.defaults) + [item for item in statement.args.kw_defaults if item is not None]
+                    for default in defaults:
+                        try:
+                            ast.literal_eval(default)
+                        except (ValueError, TypeError):
+                            errors.append(f"function '{statement.name}' has a non-literal default expression")
+                continue
+            if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant) and isinstance(statement.value.value, str):
+                continue
+            if isinstance(statement, (ast.Assign, ast.AnnAssign)):
+                value = statement.value
+                try:
+                    ast.literal_eval(value)
+                    continue
+                except (ValueError, TypeError):
+                    pass
+                if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute) and value.args:
+                    safe_factory = (
+                        isinstance(value.func.value, ast.Name)
+                        and ((value.func.value.id == "re" and value.func.attr == "compile")
+                             or (value.func.value.id == "logging" and value.func.attr == "getLogger"))
+                    )
+                    if safe_factory:
+                        try:
+                            ast.literal_eval(value.args[0])
+                            continue
+                        except (ValueError, TypeError):
+                            pass
+            errors.append(f"module-level {type(statement).__name__} is not permitted in new tools")
+        return sorted(set(errors))
+
+    @staticmethod
+    def _validate_tool_annotations(path: Path, source: str) -> list[str]:
+        if path.parts[-2] != "tools":
+            return []
+        try:
+            tree = ast.parse(source, filename=str(path))
+        except SyntaxError as exc:
+            return [f"Syntax error: {exc}"]
+        errors: list[str] = []
+        for node in tree.body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) or node.name.startswith("_"):
+                continue
+            if not ast.get_docstring(node):
+                errors.append(f"Public tool '{node.name}' needs a docstring.")
+            args = node.args.posonlyargs + node.args.args + node.args.kwonlyargs
+            missing = [arg.arg for arg in args if arg.annotation is None]
+            if node.args.vararg and node.args.vararg.annotation is None:
+                missing.append("*" + node.args.vararg.arg)
+            if node.args.kwarg and node.args.kwarg.annotation is None:
+                missing.append("**" + node.args.kwarg.arg)
+            if missing or node.returns is None:
+                errors.append(f"Public tool '{node.name}' needs complete parameter and return annotations.")
+        return errors
+
+    def validate(self, change_id: str, python_exe: Path | None = None) -> dict[str, Any]:
+        record = self.get(change_id)
+        if record.get("status") not in {"draft", "staged", "validated"}:
+            raise SelfDevError("Only draft or staged changes can be validated.")
+        workspace = Path(record["workspace"])
+        changed = self._changed_paths(record)
+        if not changed:
+            raise SelfDevError("Candidate worktree has no changes.")
+        errors: list[str] = []
+        review_flags: list[str] = []
+        for rel in changed:
+            try:
+                target = self.editable_path(change_id, rel, allow_new_tool=True, allow_new_test=True)
+                if not target.is_file() or target.stat().st_size > MAX_SOURCE_BYTES:
+                    raise SelfDevError("File is missing or exceeds the source size limit.")
+                source = target.read_text(encoding="utf-8")
+                if target.suffix == ".py":
+                    try:
+                        tree = ast.parse(source, filename=str(target))
+                    except SyntaxError as exc:
+                        errors.append(f"{rel}: {exc}")
+                        continue
+                    errors.extend(f"{rel}: {message}" for message in self._validate_tool_annotations(target, source))
+                    if re.search(r"\b(eval|exec)\s*\(", source):
+                        errors.append(f"{rel}: dynamic eval/exec is not permitted in generated code.")
+                    is_new_file = subprocess.run(
+                        ["git", "cat-file", "-e", f"{record['base_sha']}:{rel}"],
+                        cwd=str(workspace), capture_output=True,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    ).returncode != 0
+                    if is_new_file and rel.startswith("tools/"):
+                        errors.extend(
+                            f"{rel}: {message}"
+                            for message in self._validate_new_tool_imports(tree)
+                        )
+                    if re.search(r"\b(subprocess|ctypes|winreg)\b|\bos\.system\s*\(", source):
+                        review_flags.append(f"{rel}: uses process/native/system access and requires careful review")
+            except SelfDevError as exc:
+                errors.append(f"{rel}: {exc}")
+            except (OSError, UnicodeError) as exc:
+                errors.append(f"{rel}: cannot read candidate: {exc}")
+
+        if errors:
+            record.update(status="failed", validation={"errors": errors, "review_flags": review_flags})
+            self._save(record)
+            return record["validation"]
+
+        interpreter = python_exe or _repo_python(self.repo_root)
+        if interpreter is None:
+            errors.append("A project Python interpreter was not found; compile validation cannot run.")
+        else:
+            proc = subprocess.run(
+                [str(interpreter), "-m", "compileall", "-q", "core", "tools", "voice", "tests", "main.py"],
+                cwd=str(workspace),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.returncode:
+                errors.append((proc.stderr or proc.stdout).strip()[-3000:] or "compileall failed")
+
+        validation = {
+            "static_checks": ["editable-path allowlist", "AST parse", "generated tool annotations", "compileall"],
+            "errors": errors,
+            "review_flags": review_flags,
+            "changed_files": changed,
+            "tests_executed": False,
+            "validated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        record.update(status="validated" if not errors else "failed", files=changed, validation=validation)
+        self._save(record)
+        return validation
+
+    def run_tests(self, change_id: str, safety_gate: Any, timeout_seconds: int = 240) -> dict[str, Any]:
+        """Run repository tests in a candidate worktree after explicit user approval."""
+        record = self.get(change_id)
+        if record.get("status") != "validated":
+            raise SelfDevError("Run static validation successfully before candidate tests.")
+        tests_dir = Path(record["workspace"]) / "tests"
+        if not tests_dir.is_dir():
+            return {"status": "no_tests", "message": "No tests/ directory is present in this repository."}
+        if not safety_gate.confirm(
+            "selfdev_run_tests",
+            f"Run tests for self-change {change_id}",
+            details=(
+                "Tests execute candidate Python code in an isolated Git worktree. "
+                "They do not run in an OS-level sandbox and can access this user account. "
+                "Approve only if you trust the candidate diff.\n\n"
+                + self.diff_text(change_id, max_chars=4500)
+            ),
+        ):
+            return {"status": "denied", "change_id": change_id}
+        interpreter = _repo_python(self.repo_root)
+        if interpreter is None:
+            return {"status": "error", "message": "Project Python interpreter not found."}
+        workspace = Path(record["workspace"])
+        proc = subprocess.run(
+            [str(interpreter), "-m", "unittest", "discover", "-s", "tests", "-v"],
+            cwd=str(workspace), stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=max(10, min(600, int(timeout_seconds))),
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        output = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-6000:]
+        validation = record.get("validation") or {}
+        validation.update(
+            tests_executed=True,
+            test_exit_code=proc.returncode,
+            test_output=output,
+            tests_passed=proc.returncode == 0,
+        )
+        record["validation"] = validation
+        record["status"] = "validated" if proc.returncode == 0 else "failed"
+        self._save(record)
+        return {
+            "status": "passed" if proc.returncode == 0 else "failed",
+            "exit_code": proc.returncode,
+            "output": output,
+        }
+
+    def diff_text(self, change_id: str, max_chars: int = 9000) -> str:
+        record = self.get(change_id)
+        workspace = Path(record["workspace"])
+        paths = self._changed_paths(record)
+        if not paths:
+            return "No candidate diff."
+        for rel in paths:
+            self.editable_path(change_id, rel, allow_new_tool=True)
+        commit_sha = record.get("commit_sha")
+        if commit_sha:
+            diff = self._git(workspace, "show", "--format=", "--binary", str(commit_sha), timeout=60)
+        else:
+            add = subprocess.run(
+                ["git", "add", "--", *paths], cwd=str(workspace), capture_output=True, text=True,
+                timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if add.returncode:
+                raise SelfDevError(f"Could not stage candidate diff: {add.stderr.strip()}")
+            diff = self._git(workspace, "diff", "--cached", "--binary", timeout=60)
+        if len(diff) > max_chars:
+            diff = diff[:max_chars] + "\n... diff truncated; inspect candidate branch for full patch."
+        return diff
+
+    def commit_candidate(self, change_id: str) -> str:
+        record = self.get(change_id)
+        if record.get("status") != "validated":
+            raise SelfDevError("Run validation successfully before committing the candidate branch.")
+        workspace = Path(record["workspace"])
+        diff = self.diff_text(change_id)
+        if diff == "No candidate diff.":
+            raise SelfDevError(diff)
+        hook_dir = self._hooks_dir()
+        self._git(
+            workspace,
+            "-c", f"core.hooksPath={hook_dir}",
+            "-c", "user.name=Ultron Self-Developer",
+            "-c", "user.email=ultron-selfdev@localhost",
+            "commit", "-m", f"Self-development: {record['request'][:72]}",
+            timeout=120,
+        )
+        commit_sha = self._git(workspace, "rev-parse", "HEAD")
+        record.update(status="awaiting_approval", commit_sha=commit_sha)
+        self._save(record)
+        return commit_sha
+
+    def promote(self, change_id: str, safety_gate: Any) -> dict[str, Any]:
+        record = self.get(change_id)
+        if record.get("status") != "awaiting_approval" or not record.get("commit_sha"):
+            raise SelfDevError("This change is not validated and ready for approval.")
+        if self._git(self.repo_root, "status", "--porcelain"):
+            raise SelfDevError("Source checkout became dirty; refusing to promote over local edits.")
+        current_sha = self._git(self.repo_root, "rev-parse", "HEAD")
+        if current_sha != record["base_sha"]:
+            raise SelfDevError("Source checkout changed since staging. Create a fresh candidate against the new revision.")
+        diff = self.diff_text(change_id, max_chars=6500)
+        if not safety_gate.confirm(
+            "self_promote_code",
+            f"Promote validated self-change {change_id}",
+            details=(f"Request: {record['request']}\nBranch: {record['branch']}\n\n{diff}"),
+        ):
+            record.update(status="awaiting_approval", last_decision="denied")
+            self._save(record)
+            return {"status": "denied", "change_id": change_id}
+
+        self._git(
+            self.repo_root,
+            "-c", f"core.hooksPath={self._hooks_dir()}",
+            "merge", "--ff-only", record["branch"], timeout=120,
+        )
+        promoted_sha = self._git(self.repo_root, "rev-parse", "HEAD")
+        record.update(status="promoted", promoted_sha=promoted_sha, promoted_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        self._save(record)
+        return {"status": "promoted", "change_id": change_id, "commit": promoted_sha, "files": record.get("files", [])}
+
+    def rollback(self, change_id: str, safety_gate: Any) -> dict[str, Any]:
+        record = self.get(change_id)
+        commit = record.get("promoted_sha")
+        if record.get("status") != "promoted" or not commit:
+            raise SelfDevError("Only promoted self-changes can be rolled back.")
+        if self._git(self.repo_root, "status", "--porcelain"):
+            raise SelfDevError("Source checkout has local edits; refusing to rollback over them.")
+        is_ancestor = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", commit, "HEAD"], cwd=str(self.repo_root),
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if is_ancestor.returncode != 0:
+            raise SelfDevError("Promoted commit is not an ancestor of the current branch; rollback needs manual review.")
+        if not safety_gate.confirm(
+            "self_rollback_code",
+            f"Rollback promoted self-change {change_id}",
+            details=f"Revert commit {commit}\nOriginal request: {record['request']}",
+        ):
+            return {"status": "denied", "change_id": change_id}
+        self._git(
+            self.repo_root,
+            "-c", "user.name=Ultron Self-Developer",
+            "-c", "user.email=ultron-selfdev@localhost",
+            "-c", f"core.hooksPath={self._hooks_dir()}",
+            "revert", "--no-edit", commit, timeout=120,
+        )
+        rollback_sha = self._git(self.repo_root, "rev-parse", "HEAD")
+        record.update(status="rolled_back", rollback_sha=rollback_sha)
+        self._save(record)
+        return {"status": "rolled_back", "change_id": change_id, "commit": rollback_sha}
+
+    def discard(self, change_id: str, safety_gate: Any) -> dict[str, Any]:
+        record = self.get(change_id)
+        if record.get("status") in {"promoted", "rolled_back"}:
+            raise SelfDevError("Promoted changes are retained in Git history; use rollback instead.")
+        if not safety_gate.confirm(
+            "self_discard_candidate",
+            f"Discard isolated self-change {change_id}",
+            details=f"Remove worktree {record['workspace']} and branch {record['branch']}.",
+        ):
+            return {"status": "denied", "change_id": change_id}
+        workspace = Path(record["workspace"])
+        self._git(self.repo_root, "worktree", "remove", "--force", str(workspace), timeout=120)
+        self._git(self.repo_root, "branch", "-D", record["branch"])
+        record.update(status="discarded")
+        self._save(record)
+        return {"status": "discarded", "change_id": change_id}
+
+
+def _repo_python(repo_root: Path) -> Path | None:
+    candidates = (
+        repo_root / ".venv" / "Scripts" / "python.exe",
+        repo_root / ".venv" / "bin" / "python",
+        Path(sys.executable),
+    )
+    return next((candidate for candidate in candidates if candidate.is_file()), None)
+
+
+def _tracked_backend_python_files(repo_root: Path) -> list[Path]:
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files", "--", "core", "tools", "voice", "tests", "main.py"],
+            cwd=str(repo_root), capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if proc.returncode == 0:
+            return [
+                (repo_root / line).resolve()
+                for line in proc.stdout.splitlines()
+                if line.endswith(".py") and (repo_root / line).is_file()
+            ]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return sorted(
+        path for root in ("core", "tools", "voice", "tests")
+        for path in (repo_root / root).rglob("*.py")
+        if "__pycache__" not in path.parts
+    ) + ([repo_root / "main.py"] if (repo_root / "main.py").is_file() else [])
+
+
+def validate_editable_relative_path(relative_path: str, allow_new_tool: bool = False) -> str:
+    """Validate the self-development file allowlist and return canonical relative path."""
+    rel = relative_path.replace("\\", "/").strip().lstrip("/")
+    parts = Path(rel).parts
+    if not rel or ".." in parts or len(parts) != 2 or not rel.endswith(".py"):
+        raise SelfDevError("Only top-level backend Python modules may be self-modified.")
+    if parts[0] not in EDITABLE_ROOTS:
+        raise SelfDevError("The HUD, QML, themes, shaders, build files, and user data are read-only to self-development.")
+    if rel in PROTECTED_PATHS:
+        raise SelfDevError(f"Safety-critical file '{rel}' is protected from autonomous edits.")
+    return Path(*parts).as_posix()

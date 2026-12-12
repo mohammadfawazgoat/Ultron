@@ -1,6 +1,9 @@
 <#
 .SYNOPSIS
-    Safely rebuilds Ultron into a staging directory while running, swaps dist_new\Ultron, and relaunches.
+    Builds Ultron in a unique staging directory, smoke-tests it, then swaps with rollback.
+.DESCRIPTION
+    Never deletes the current build before a successful staged build exists. The previous
+    app directory is preserved under dist_new as a rollback copy.
 #>
 param(
     [int]$ParentPid = 0,
@@ -8,78 +11,121 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = Split-Path -Parent $PSScriptRoot
+$RepoRoot = (Split-Path -Parent $PSScriptRoot) | Resolve-Path
 Set-Location $RepoRoot
 
-$LogDir = Join-Path $env:APPDATA "Ultron\logs"
+$AppDataRoot = Join-Path $env:APPDATA "Ultron"
+$LogDir = Join-Path $AppDataRoot "logs"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $LogFile = Join-Path $LogDir "self_rebuild.log"
+$BuildId = "$(Get-Date -Format 'yyyyMMdd_HHmmss')_$([guid]::NewGuid().ToString('N').Substring(0,8))"
+$StagingDist = Join-Path $RepoRoot "dist_new_staging_$BuildId"
+$StagingWork = Join-Path $RepoRoot "build_new_staging_$BuildId"
+$TargetParent = Join-Path $RepoRoot "dist_new"
+$TargetApp = Join-Path $TargetParent "Ultron"
+$BackupApp = Join-Path $TargetParent "Ultron.rollback_$BuildId"
+$StagedApp = Join-Path $StagingDist "Ultron"
 
-function Write-BuildLog([string]$Msg) {
-    $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $Msg"
+function Write-BuildLog([string]$Message) {
+    $line = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $Message"
     $line | Out-File -FilePath $LogFile -Append -Encoding utf8
 }
 
-Write-BuildLog "=== Self-rebuild started (ParentPid=$ParentPid, Restart=$RestartAfter) ==="
-
-$PythonExe = Join-Path $RepoRoot ".venv\Scripts\python.exe"
-$QsbExe = Join-Path $RepoRoot ".venv\Scripts\pyside6-qsb.exe"
-$PyInstallerExe = Join-Path $RepoRoot ".venv\Scripts\pyinstaller.exe"
-
-if (-not (Test-Path $PyInstallerExe)) {
-    Write-BuildLog "ERROR: PyInstaller not found at $PyInstallerExe"
-    exit 1
+function Remove-OwnedDirectory([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $resolved = (Resolve-Path -LiteralPath $Path).Path
+    $repoPrefix = $RepoRoot.Path.TrimEnd('\') + '\'
+    if (-not $resolved.StartsWith($repoPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to remove a staging path outside the repository: $resolved"
+    }
+    Remove-Item -LiteralPath $resolved -Recurse -Force
 }
 
+Write-BuildLog "=== Staged rebuild started (id=$BuildId, parent=$ParentPid, restart=$RestartAfter) ==="
+$PythonExe = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+$PyInstallerExe = Join-Path $RepoRoot ".venv\Scripts\pyinstaller.exe"
+
 try {
-    Write-BuildLog "Compiling GLSL shaders..."
-    & $QsbExe --qt6 -o (Join-Path $RepoRoot "ui\shaders\orb.frag.qsb") (Join-Path $RepoRoot "ui\shaders\orb.frag")
-    & $QsbExe --qt6 -o (Join-Path $RepoRoot "ui\shaders\hologram.frag.qsb") (Join-Path $RepoRoot "ui\shaders\hologram.frag")
-
-    $StagingDist = Join-Path $RepoRoot "dist_new_staging"
-    if (Test-Path $StagingDist) {
-        Remove-Item -Recurse -Force $StagingDist
+    if (-not (Test-Path -LiteralPath $PyInstallerExe)) {
+        throw "PyInstaller not found at $PyInstallerExe"
+    }
+    if (-not (Test-Path -LiteralPath $PythonExe)) {
+        throw "Project Python not found at $PythonExe"
+    }
+    foreach ($asset in @("ui\shaders\orb.frag.qsb", "ui\shaders\hologram.frag.qsb", "assets\ultron.ico")) {
+        if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot $asset))) {
+            throw "Required build asset is missing: $asset"
+        }
     }
 
-    Write-BuildLog "Running PyInstaller into $StagingDist..."
-    & $PyInstallerExe --noconfirm --clean --distpath $StagingDist --workpath (Join-Path $RepoRoot "build_new") (Join-Path $RepoRoot "ultron.spec") *>> $LogFile
+    Write-BuildLog "Building into unique staging directory $StagingDist"
+    & $PyInstallerExe --noconfirm --clean --distpath $StagingDist --workpath $StagingWork (Join-Path $RepoRoot "ultron.spec") *>> $LogFile
     if ($LASTEXITCODE -ne 0) {
-        Write-BuildLog "ERROR: PyInstaller failed with exit code $LASTEXITCODE"
-        exit $LASTEXITCODE
+        throw "PyInstaller failed with exit code $LASTEXITCODE"
+    }
+    $StagedExe = Join-Path $StagedApp "Ultron.exe"
+    if (-not (Test-Path -LiteralPath $StagedExe)) {
+        throw "Staged Ultron.exe was not created."
     }
 
-    $StagedApp = Join-Path $StagingDist "Ultron"
-    $TargetApp = Join-Path $RepoRoot "dist_new\Ultron"
+    Write-BuildLog "Smoke-testing bundled tool loading and UI"
+    $ToolSmoke = Start-Process -FilePath $StagedExe -ArgumentList @('--self-check') -WorkingDirectory $StagedApp -PassThru
+    if (-not $ToolSmoke.WaitForExit(45000)) {
+        Stop-Process -Id $ToolSmoke.Id -Force -ErrorAction SilentlyContinue
+        throw "Staged tool-loading smoke test timed out. Existing build was not touched."
+    }
+    if ($ToolSmoke.ExitCode -ne 0) {
+        throw "Staged tool-loading smoke test failed with exit code $($ToolSmoke.ExitCode). Existing build was not touched."
+    }
 
-    if (-not (Test-Path (Join-Path $StagedApp "Ultron.exe"))) {
-        Write-BuildLog "ERROR: Staged Ultron.exe missing."
-        exit 1
+    $Smoke = Start-Process -FilePath $StagedExe -ArgumentList @('--ui-demo', '--demo-ms', '1200') -WorkingDirectory $StagedApp -PassThru
+    if (-not $Smoke.WaitForExit(45000)) {
+        Stop-Process -Id $Smoke.Id -Force -ErrorAction SilentlyContinue
+        throw "Staged UI smoke test timed out. Existing build was not touched."
+    }
+    if ($Smoke.ExitCode -ne 0) {
+        throw "Staged UI smoke test failed with exit code $($Smoke.ExitCode). Existing build was not touched."
     }
 
     if ($ParentPid -gt 0) {
-        Write-BuildLog "Stopping running Ultron process PID=$ParentPid for clean swap..."
-        Stop-Process -Id $ParentPid -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 900
+        $Parent = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue
+        if ($Parent) {
+            if ($Parent.ProcessName -notin @("Ultron", "python", "pythonw")) {
+                throw "Refusing to stop unexpected parent process '$($Parent.ProcessName)' (PID $ParentPid)."
+            }
+            Write-BuildLog "Stopping only the requesting process PID=$ParentPid for the directory swap."
+            Stop-Process -Id $ParentPid -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 900
+        }
     }
-    Get-Process -Name "Ultron" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 600
 
-    if (Test-Path $TargetApp) {
-        Remove-Item -Recurse -Force $TargetApp
+    New-Item -ItemType Directory -Force -Path $TargetParent | Out-Null
+    $oldMoved = $false
+    try {
+        if (Test-Path -LiteralPath $TargetApp) {
+            Move-Item -LiteralPath $TargetApp -Destination $BackupApp
+            $oldMoved = $true
+            Write-BuildLog "Previous build preserved at $BackupApp"
+        }
+        Move-Item -LiteralPath $StagedApp -Destination $TargetApp
+        Write-BuildLog "Staged build promoted to $TargetApp"
+    } catch {
+        if ($oldMoved -and -not (Test-Path -LiteralPath $TargetApp) -and (Test-Path -LiteralPath $BackupApp)) {
+            Move-Item -LiteralPath $BackupApp -Destination $TargetApp
+            Write-BuildLog "Swap failed; previous build restored."
+        }
+        throw
     }
-    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $TargetApp) | Out-Null
-    Move-Item -Path $StagedApp -Destination $TargetApp
-    Remove-Item -Recurse -Force $StagingDist -ErrorAction SilentlyContinue
-
-    Write-BuildLog "Swap succeeded -> $TargetApp\Ultron.exe"
 
     if ($RestartAfter) {
-        $ExePath = Join-Path $TargetApp "Ultron.exe"
-        Write-BuildLog "Relaunching $ExePath..."
-        Start-Process -FilePath $ExePath -WorkingDirectory $TargetApp
+        Start-Process -FilePath (Join-Path $TargetApp "Ultron.exe") -WorkingDirectory $TargetApp
+        Write-BuildLog "Restarted the newly promoted app."
     }
-    Write-BuildLog "=== Self-rebuild complete ==="
+    Write-BuildLog "=== Rebuild succeeded; rollback copy retained at $BackupApp ==="
 } catch {
-    Write-BuildLog "EXCEPTION: $_"
-    exit 1
+    Write-BuildLog "ERROR: $_"
+    throw
+} finally {
+    Remove-OwnedDirectory $StagingDist
+    Remove-OwnedDirectory $StagingWork
 }

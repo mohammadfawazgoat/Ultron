@@ -1,7 +1,7 @@
 ; Inno Setup script for Ultron Desktop AI Voice Assistant
 
 #define MyAppName "Ultron"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.2.0"
 #define MyAppPublisher "Ultron Desktop AI"
 #define MyAppExeName "Ultron.exe"
 

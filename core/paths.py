@@ -62,6 +62,11 @@ def get_backups_dir() -> Path:
     return get_user_data_dir() / "backups"
 
 
+def get_selfdev_dir() -> Path:
+    """Return the isolated self-development workspaces and change metadata directory."""
+    return get_user_data_dir() / "selfdev"
+
+
 def get_source_repo_dir() -> Path | None:
     """Locate the editable Ultron source repository root (works from source or packaged .exe)."""
     override = os.environ.get("ULTRON_REPO_DIR", "").strip()
@@ -108,7 +113,15 @@ def get_env_path() -> Path:
 def ensure_user_data_dirs() -> Path:
     """Create app-data subdirectories and migrate bundled default themes if missing."""
     root = get_user_data_dir()
-    for subdir in (root, get_themes_dir(), get_logs_dir(), get_data_dir(), get_models_dir()):
+    for subdir in (
+        root,
+        get_themes_dir(),
+        get_logs_dir(),
+        get_data_dir(),
+        get_models_dir(),
+        get_backups_dir(),
+        get_selfdev_dir(),
+    ):
         subdir.mkdir(parents=True, exist_ok=True)
 
     bundled_themes = get_bundle_dir() / "themes"
@@ -224,6 +237,9 @@ def load_settings() -> dict[str, Any]:
         "tts_voice": "bm_george",
         "whisper_model": "tiny.en",
         "gemini_model": "gemini-3.5-flash-lite",
+        "coding_provider": "auto",
+        "coding_gemini_model": "gemini-3.5-flash-lite",
+        "coding_local_model": "qwen2.5-coder:7b",
     }
     if not path.exists():
         return defaults

@@ -120,6 +120,13 @@ class MemoryStore:
         except json.JSONDecodeError:
             return row["value"]
 
+    def delete_preference(self, key: str) -> bool:
+        """Delete one named preference, returning whether it existed."""
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM preferences WHERE key = ?", (key,))
+            self._conn.commit()
+            return cur.rowcount > 0
+
     def get_all_preferences(self) -> dict[str, Any]:
         """Return all stored preferences as a dictionary."""
         with self._lock:
