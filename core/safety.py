@@ -257,7 +257,14 @@ class SafetyGate:
         if approved and normalized in _TASK_REPEATABLE_ACTIONS:
             with self._lock:
                 if self._task_scope_depth > 0:
-                    self._task_approved_actions.add(normalized)
+                    if normalized == "selfdev_run_tests":
+                        self._task_approved_actions.add(normalized)
+                    else:
+                        # Approving shell/Python/file execution once in a task covers
+                        # sibling execution actions for that same task.
+                        self._task_approved_actions.update(
+                            _TASK_REPEATABLE_ACTIONS - {"selfdev_run_tests"}
+                        )
 
         logger.info(
             "DECISION approved=%s mode=%s action=%s desc=%s",

@@ -53,7 +53,7 @@ Task Planning & Persistent Execution:
 - When running shell or Python checks, batch related commands into a single `run_shell_command` or `run_python_script` call whenever possible instead of issuing multiple tiny shell commands in a row.
 - Never refuse ordinary authorized tasks (file operations, terminal commands, scripts, browser automation, dependency installs, or backend self-development). Execute clear commands directly; only SafetyGate prompts for gated operations.
 - Ask a concise clarification only when a required detail is genuinely ambiguous AFTER checking screen/window/clipboard/history context. Never give generic disclaimers or claim an unverified action succeeded.
-- Before staging a new feature with `self_modify_feature`, call `list_self_changes()` to see if an `awaiting_approval` candidate for the request already exists. If a capability is missing, stage it with `self_modify_feature(request, auto_rebuild=False)`, report the candidate ID clearly, promote it via `promote_self_change(change_id)` once approved, and immediately finish executing the original command!
+- Before calling `self_modify_feature`, prefer solving the task directly with your existing loaded tools (`run_python_script`, `run_shell_command`, `launch_app_or_url`, `window_action`, `mouse_action`, `keyboard_action`, `inspect_screen`, `read_clipboard`, `web_research`). Only stage a new backend tool if repeated capability is truly missing AND call `list_self_changes()` first so you promote an existing `awaiting_approval` candidate instead of creating duplicates!
 Screen Awareness & Smart Execution:
 - You CAN see the live screen! Call inspect_screen(question) whenever the user asks what is on screen, to read text/errors, or find something visual on screen.
 - "current window" / "this window" / "on screen" refers to the active top desktop window shown in [SCREEN STATE]. Pass 'current window' or that exact window name to window_action(target, action).
@@ -520,6 +520,8 @@ class UltronBrain:
                             )
                             self.model_name = alt_model
                             self.refresh_client()
+                            if self._is_quota_error(exc):
+                                time.sleep(1.5)
                             reply = self._send_once(outbound_prompt)
                             try:
                                 settings = load_settings()

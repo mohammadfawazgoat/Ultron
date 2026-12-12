@@ -211,9 +211,10 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
 
         allow_norm = re.sub(r"^(?:hey\s+|ok\s+|okay\s+|hi\s+)?ultron\s+", "", normalize_text(cleaned)).strip()
         if allow_norm in {
-            "allow everything", "allow all", "allow all actions",
-            "allow all commands", "auto allow everything", "stop prompting",
-        }:
+            "allow everything", "aloha everything", "allow every thing",
+            "allow all", "allow all actions", "allow all commands",
+            "auto allow everything", "stop prompting",
+        } or ("everything" in allow_norm and ("allow" in allow_norm or "aloha" in allow_norm)):
             def _confirm_session_grant() -> None:
                 from core.safety import RiskLevel
 
@@ -325,7 +326,7 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
                 with gate.task_scope():
                     reply = ""
                     prompt_for_attempt = text
-                    max_attempts = 5
+                    max_attempts = 3
                     for attempt in range(1, max_attempts + 1):
                         if worker_stop.is_set() or (attempt > 1 and not cloud_queue.empty()):
                             break
@@ -353,10 +354,11 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
                                 heal = auto_heal_runtime_error(reply, user_command=text)
                                 if heal.get("healed"):
                                     brain._refresh_tool_registry_if_changed(force=True)
+                                time.sleep(1.5)
                                 prompt_for_attempt = (
                                     f"Attempt {attempt} did not finish the task ({reply[:200]}). "
-                                    "Do NOT give up or repeat the same failing step. Inspect active window/screen/clipboard "
-                                    "or list_self_changes(), fix any error or missing step, try an alternative working approach, "
+                                    "Do NOT repeat the same failing step or duplicate an awaiting_approval candidate. "
+                                    "Inspect active window/screen/clipboard or list_self_changes(), use an existing working tool or script, "
                                     f"and execute the original request cleanly: {text}"
                                 )
                                 continue
@@ -368,6 +370,7 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
                                 heal = auto_heal_runtime_error(str(err), user_command=text)
                                 if heal.get("healed"):
                                     brain._refresh_tool_registry_if_changed(force=True)
+                                time.sleep(1.5)
                                 prompt_for_attempt = (
                                     f"Previous attempt raised {err!r}. Diagnose the issue, fix or adapt your approach, "
                                     f"and complete: {text}"

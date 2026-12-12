@@ -183,6 +183,7 @@ class SelfThinkingRoutingTests(unittest.TestCase):
                 with gate.task_scope():
                     self.assertTrue(gate.confirm("run_shell_command", "Run 1", details="echo 1"))
                     self.assertTrue(gate.confirm("run_shell_command", "Run 2", details="echo 2"))
+                    self.assertTrue(gate.confirm("run_python_script", "Py 1", details="print(1)"))
                     self.assertTrue(gate.confirm("selfdev_run_tests", "Test 1"))
                     self.assertTrue(gate.confirm("selfdev_run_tests", "Test 2"))
                     self.assertTrue(gate.confirm("self_promote_code", "Promote 1"))
@@ -206,14 +207,62 @@ class SelfThinkingRoutingTests(unittest.TestCase):
                         handler.close()
 
     def test_install_approved_dependency_skips_prompt_when_already_installed(self) -> None:
+        from pathlib import Path
         from unittest.mock import patch
         from tools import dependency_manager
 
-        with patch("tools.dependency_manager._installed_venv_version", return_value="2025.01.01"):
-            with patch("tools.dependency_manager.get_safety_gate") as mock_gate:
-                res = dependency_manager.install_approved_dependency("yt-dlp")
+        fake_root = Path("C:/UltronRepo")
+        fake_py = fake_root / ".venv" / "Scripts" / "python.exe"
+        with (
+            patch("tools.dependency_manager.get_source_repo_dir", return_value=fake_root),
+            patch("tools.dependency_manager._venv_python", return_value=fake_py),
+            patch("tools.dependency_manager._installed_venv_version", return_value="2025.01.01"),
+            patch("tools.dependency_manager.get_safety_gate") as mock_gate,
+        ):
+            res = dependency_manager.install_approved_dependency("yt-dlp")
         self.assertEqual(res.get("status"), "already_installed")
         mock_gate.assert_not_called()
+
+    def test_apply_model_plan_overwrites_existing_candidate_tool_and_test(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from core.selfdev import SelfDevelopmentStore
+        from tools.self_engineer import _apply_model_plan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            temp = Path(tmp)
+            repo = temp / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, capture_output=True, check=True)
+            for folder in ("core", "tools", "voice", "tests"):
+                (repo / folder).mkdir()
+                (repo / folder / "__init__.py").write_text('"""pkg"""\n', encoding="utf-8")
+            (repo / "main.py").write_text('"""entry"""\n', encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=repo, capture_output=True, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-m", "base"],
+                cwd=repo, capture_output=True, check=True,
+            )
+
+            store = SelfDevelopmentStore(repo, data_root=temp / "selfdev")
+            rec = store.create("Test repair overwrite")
+            cid = rec["change_id"]
+            store.add_tool_module(cid, "tools/demo_mod.py", 'def f() -> int:\n    """v1"""\n    return 1\n')
+            store.add_test_module(cid, "tests/test_demo_mod.py", "import unittest\n")
+
+            res = _apply_model_plan(
+                store,
+                cid,
+                {
+                    "new_tool": {"path": "tools/demo_mod.py", "content": 'def f() -> int:\n    """v2"""\n    return 2\n'},
+                    "new_tests": [{"path": "tests/test_demo_mod.py", "content": "import unittest\n# v2\n"}],
+                },
+            )
+            self.assertTrue(all(not str(item).startswith(("Rejected", "Could not")) for item in res), res)
+            self.assertIn("return 2", (Path(rec["workspace"]) / "tools" / "demo_mod.py").read_text(encoding="utf-8"))
+            self.assertIn("# v2", (Path(rec["workspace"]) / "tests" / "test_demo_mod.py").read_text(encoding="utf-8"))
+
 
 
 

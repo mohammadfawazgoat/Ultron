@@ -327,6 +327,28 @@ def _file_context(store: SelfDevelopmentStore, change_id: str, files: list[str])
     return "\n\n".join(blobs)
 
 
+def _upsert_candidate_file(
+    store: SelfDevelopmentStore,
+    change_id: str,
+    relative: str,
+    content: str,
+    *,
+    is_test: bool,
+) -> str:
+    """Create a candidate tool/test module or cleanly overwrite one already created in this candidate."""
+    rel = relative.replace("\\", "/").strip().lstrip("/")
+    record = store.get(change_id)
+    target = store.editable_path(change_id, rel, allow_new_tool=not is_test, allow_new_test=is_test)
+    if target.is_file() and rel in record.get("files", []):
+        old = target.read_text(encoding="utf-8")
+        if old == content:
+            return f"No changes needed for {rel}."
+        return store.apply_patch(change_id, rel, old, content)
+    if is_test:
+        return store.add_test_module(change_id, rel, content)
+    return store.add_tool_module(change_id, rel, content)
+
+
 def _apply_model_plan(store: SelfDevelopmentStore, change_id: str, plan: dict[str, Any]) -> list[str]:
     results: list[str] = []
     for patch in plan.get("patches") or []:
@@ -347,14 +369,22 @@ def _apply_model_plan(store: SelfDevelopmentStore, change_id: str, plan: dict[st
     new_tool = plan.get("new_tool")
     if isinstance(new_tool, dict) and new_tool.get("path") and new_tool.get("content"):
         try:
-            results.append(store.add_tool_module(change_id, str(new_tool["path"]), str(new_tool["content"])))
+            results.append(
+                _upsert_candidate_file(
+                    store, change_id, str(new_tool["path"]), str(new_tool["content"]), is_test=False
+                )
+            )
         except (SelfDevError, OSError) as exc:
             results.append(f"Rejected new tool: {exc}")
     for test_module in plan.get("new_tests") or []:
         if not isinstance(test_module, dict) or not test_module.get("path") or not test_module.get("content"):
             continue
         try:
-            results.append(store.add_test_module(change_id, str(test_module["path"]), str(test_module["content"])))
+            results.append(
+                _upsert_candidate_file(
+                    store, change_id, str(test_module["path"]), str(test_module["content"]), is_test=True
+                )
+            )
         except (SelfDevError, OSError) as exc:
             results.append(f"Rejected candidate test: {exc}")
     return results
@@ -535,7 +565,7 @@ def _self_modify_feature_impl(request: str, auto_rebuild: bool = False) -> str:
                 t_res = {"status": "failed", "output": f"Repair parsing/patch error on attempt {t_rep}: {exc}"}
         return val, t_res
 
-    validation, test_result = _validate_and_test_loop(max_val_repairs=5, max_test_repairs=5)
+    validation, test_result = _validate_and_test_loop(max_val_repairs=3, max_test_repairs=3)
 
     # If the initial strategy could not pass validation or tests, pivot once to an alternative library/design
     if validation.get("errors") or (test_result is not None and test_result.get("status") == "failed"):
@@ -545,14 +575,14 @@ def _self_modify_feature_impl(request: str, auto_rebuild: bool = False) -> str:
             changed_paths = validation.get("changed_files", []) or list(record.get("files", []))
             pivot_ctx = _file_context(store, record["change_id"], changed_paths)
             pivot_prompt = (
-                "The previous implementation failed repeatedly. Design a cleaner, simpler alternative approach using exact patches "
-                "on the existing candidate files (do not violate new-tool import or top-level rules). Return strict JSON using the prior schema.\n"
+                "The previous implementation failed. Design a cleaner, simpler alternative approach using exact patches "
+                "or full replacements for the candidate files (do not violate new-tool import or top-level rules). Return strict JSON using the prior schema.\n"
                 f"REQUEST: {request}\nPRIOR FAILURES:\n{prior_issue}\n\nCANDIDATE FILES:\n{pivot_ctx}"
             )
             pivot_text = provider.generate(pivot_prompt, temperature=0.15, max_tokens=4500)
             pivot_plan = json.loads(_strip_json_fences(pivot_text))
             _apply_model_plan(store, record["change_id"], pivot_plan)
-            validation, test_result = _validate_and_test_loop(max_val_repairs=4, max_test_repairs=4)
+            validation, test_result = _validate_and_test_loop(max_val_repairs=2, max_test_repairs=2)
         except Exception as exc:
             logger.warning("Alternative strategy pivot failed: %s", exc)
 

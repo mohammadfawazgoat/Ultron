@@ -7,6 +7,7 @@ localhost and requires an already-installed local coding model.
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Protocol
 from urllib.error import URLError
 from urllib.parse import urlparse
@@ -50,18 +51,39 @@ class GeminiCodeProvider:
     def generate(self, prompt: str, temperature: float = 0.1, max_tokens: int = 4096) -> str:
         from google.genai import types
 
-        try:
-            response = self.client.models.generate_content(
-                model=self.model,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    temperature=max(0.0, min(1.0, float(temperature))),
-                    max_output_tokens=max(256, min(8192, int(max_tokens))),
-                    thinking_config=types.ThinkingConfig(thinking_level="LOW"),
-                ),
-            )
-        except Exception as exc:
-            raise CodeProviderError(f"Gemini code generation failed: {exc.__class__.__name__}.") from exc
+        cfg = types.GenerateContentConfig(
+            temperature=max(0.0, min(1.0, float(temperature))),
+            max_output_tokens=max(256, min(8192, int(max_tokens))),
+            thinking_config=types.ThinkingConfig(thinking_level="LOW"),
+        )
+        candidates = [self.model]
+        for alt in ("gemini-3.5-flash", "gemini-3.5-flash-lite"):
+            if alt not in candidates:
+                candidates.append(alt)
+
+        last_exc: Exception | None = None
+        response = None
+        for idx, model_name in enumerate(candidates):
+            try:
+                response = self.client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                    config=cfg,
+                )
+                self.model = model_name
+                break
+            except Exception as exc:
+                last_exc = exc
+                err_txt = str(exc).upper()
+                if ("429" in err_txt or "503" in err_txt or "RESOURCE_EXHAUSTED" in err_txt) and idx < len(candidates) - 1:
+                    time.sleep(1.5)
+                    continue
+                if "404" in err_txt or "NOT_FOUND" in err_txt:
+                    continue
+                break
+        if response is None:
+            assert last_exc is not None
+            raise CodeProviderError(f"Gemini code generation failed: {last_exc.__class__.__name__}.") from last_exc
         text = (getattr(response, "text", None) or "").strip()
         if not text:
             raise CodeProviderError("Gemini returned an empty code-generation response.")

@@ -469,7 +469,7 @@ class SelfDevelopmentStore:
 
     def validate(self, change_id: str, python_exe: Path | None = None) -> dict[str, Any]:
         record = self.get(change_id)
-        if record.get("status") not in {"draft", "staged", "validated"}:
+        if record.get("status") not in {"draft", "staged", "validated", "failed"}:
             raise SelfDevError("Only draft or staged changes can be validated.")
         workspace = Path(record["workspace"])
         changed = self._changed_paths(record)
