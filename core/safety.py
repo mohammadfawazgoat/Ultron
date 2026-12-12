@@ -26,7 +26,6 @@ HIGH_RISK_ACTIONS = {
     "overwrite_file",
     "write_text_file_overwrite",
     "move_or_rename_file_overwrite",
-    "close_app_or_process",
     "run_python_script",
     "run_shell_command",
     "modify_system_setting",
@@ -132,10 +131,12 @@ class SafetyGate:
     ) -> RiskLevel:
         """Classify an action as SAFE or CONFIRM_REQUIRED."""
         normalized = action_name.strip().lower()
+        if normalized in ALWAYS_CONFIRM_ACTIONS:
+            return RiskLevel.CONFIRM_REQUIRED
+        if risk_hint == RiskLevel.SAFE:
+            return RiskLevel.SAFE
         combined = f"{normalized} {details.lower()}"
-        if normalized in ALWAYS_CONFIRM_ACTIONS or any(
-            kw in combined for kw in HIGH_RISK_KEYWORDS
-        ):
+        if any(kw in combined for kw in HIGH_RISK_KEYWORDS):
             return RiskLevel.CONFIRM_REQUIRED
         if risk_hint is not None:
             return risk_hint
