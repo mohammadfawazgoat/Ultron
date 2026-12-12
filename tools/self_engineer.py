@@ -7,6 +7,8 @@ unskippable SafetyGate confirmation steps.
 
 from __future__ import annotations
 
+import ast
+import importlib.util
 import json
 import logging
 import os
@@ -138,6 +140,119 @@ def search_own_code(query: str, limit: int = 25) -> list[str]:
         Repository-relative matching lines.
     """
     return SourceIndex(_require_repo_root()).search(query, limit=limit)
+
+
+_IMPORT_TO_PYPI = {
+    "docx": "python-docx",
+    "PIL": "pillow",
+    "bs4": "beautifulsoup4",
+    "fitz": "pymupdf",
+    "cv2": "opencv-python",
+    "yaml": "pyyaml",
+    "pptx": "python-pptx",
+    "yt_dlp": "yt-dlp",
+    "pypdf": "pypdf",
+    "openpyxl": "openpyxl",
+    "pandas": "pandas",
+    "requests": "requests",
+    "httpx": "httpx",
+    "playwright": "playwright",
+}
+
+
+def _scan_missing_packages(workspace: Path, changed_paths: list[str]) -> list[str]:
+    """Return missing PyPI package names referenced by top-level imports in candidate files."""
+    stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
+    missing: list[str] = []
+    for rel in changed_paths:
+        target = (workspace / rel).resolve()
+        if not target.is_file() or target.suffix.lower() != ".py":
+            continue
+        try:
+            tree = ast.parse(target.read_text(encoding="utf-8", errors="replace"))
+        except SyntaxError:
+            continue
+        roots: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                roots.update(alias.name.split(".", 1)[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                roots.add(node.module.split(".", 1)[0])
+        for mod in sorted(roots):
+            if mod in stdlib_names or mod in {"core", "tools", "voice", "tests", "ui"}:
+                continue
+            if importlib.util.find_spec(mod) is None:
+                pkg = _IMPORT_TO_PYPI.get(mod, mod)
+                if pkg not in missing:
+                    missing.append(pkg)
+    return missing
+
+
+def _ensure_packages(packages: list[str]) -> None:
+    if not packages:
+        return
+    try:
+        from tools.dependency_manager import install_approved_dependency, list_installed_packages
+
+        for pkg_str in packages:
+            if not pkg_str:
+                continue
+            if not list_installed_packages(pkg_str):
+                set_progress(f"Installing {pkg_str}...", active=True)
+                install_approved_dependency(pkg_str)
+    except Exception:
+        pass
+
+
+def auto_heal_runtime_error(error_text: str, user_command: str = "") -> dict[str, Any]:
+    """Automatically diagnose and fix runtime errors (missing packages or broken editable tools).
+
+    Args:
+        error_text: Exception text or traceback describing the runtime failure.
+        user_command: The original user command that encountered the error.
+
+    Returns:
+        Dictionary indicating whether recovery succeeded ('healed': bool) and action taken.
+    """
+    err = (error_text or "").strip()
+    if not err:
+        return {"healed": False, "reason": "Empty error text."}
+
+    missing_match = re.search(r"No module named ['\"]([A-Za-z0-9_.-]+)['\"]", err)
+    if missing_match:
+        mod_root = missing_match.group(1).split(".", 1)[0]
+        pkg = _IMPORT_TO_PYPI.get(mod_root, mod_root)
+        try:
+            from tools.dependency_manager import install_approved_dependency
+
+            set_progress(f"Installing missing dependency {pkg}...", active=True)
+            res = install_approved_dependency(pkg)
+            if res.get("status") == "installed":
+                return {"healed": True, "action": "installed_dependency", "package": pkg}
+            return {"healed": False, "action": "install_failed", "package": pkg, "details": res}
+        except Exception as exc:
+            return {"healed": False, "reason": f"Dependency install failed: {exc}"}
+
+    # Locate an editable failing backend file mentioned in the error/traceback
+    file_match = re.search(r"((?:core|tools|voice)[\\/][A-Za-z0-9_.-]+\.py)", err)
+    if file_match:
+        rel_file = file_match.group(1).replace("\\", "/")
+        try:
+            validate_editable_relative_path(rel_file)
+            set_progress(f"Repairing {rel_file}...", active=True)
+            fix_res = self_modify_feature(
+                f"Fix this runtime error in {rel_file}: {err}. Needed to run command: {user_command}",
+                auto_rebuild=False,
+            )
+            if "awaiting_approval" in fix_res or "Validated self-development candidate" in fix_res:
+                prom = promote_self_change("")
+                if prom.get("status") == "promoted":
+                    return {"healed": True, "action": "patched_and_promoted", "file": rel_file, "details": prom}
+            return {"healed": False, "action": "repair_attempted", "file": rel_file, "details": fix_res}
+        except Exception as exc:
+            return {"healed": False, "reason": f"Auto-repair declined or failed: {exc}"}
+
+    return {"healed": False, "reason": "Error could not be matched to an auto-healable package or backend file."}
 
 
 def self_diagnose(issue_description: str = "") -> str:
@@ -296,7 +411,8 @@ def self_modify_feature(request: str, auto_rebuild: bool = False) -> str:
             "the self-development engine, app/file/system/code-runner control modules, or application entry point. Do not execute code. "
             "Preserve existing behavior. Every public tool needs a full docstring, parameter types, and return type. "
             "Do not use eval/exec/open/os.system/subprocess/pathlib in new tools; use core/tools helpers or domain libraries cleanly. "
-            "Include focused unit tests for every functional change; test code will not run without an approval dialog. "
+            "Include focused unit tests that actually call the new functions and assert real outputs (never empty 'pass' tests). "
+            "If third-party PyPI libraries are imported (e.g. 'pypdf', 'python-docx', 'openpyxl', 'yt-dlp'), list the exact PyPI package names in 'required_packages'. "
             "Return strict JSON only with schema: "
             "{\"patches\":[{\"file\":\"tools/x.py\",\"search\":\"exact old text\","
             "\"replace\":\"new text\",\"summary\":\"reason\"}],"
@@ -315,14 +431,15 @@ def self_modify_feature(request: str, auto_rebuild: bool = False) -> str:
 
     validation = store.validate(record["change_id"])
     repairs = 0
-    if validation.get("errors"):
-        repairs = 1
+    while validation.get("errors") and repairs < 3:
+        repairs += 1
+        set_progress(f"Fixing validation errors (attempt {repairs}/3)...", active=True)
         try:
             changed_paths = validation.get("changed_files", [])
             repair_context = _file_context(store, record["change_id"], changed_paths)
             repair_prompt = (
-                "Repair the candidate once. Fix only the listed static validation failures using exact patches. "
-                "Do not broaden scope. Return strict JSON only using the prior patches/new_tool/new_tests schema.\n"
+                "Fix all listed static validation failures using exact patches. "
+                "Do not broaden scope. Return strict JSON only using the prior patches/required_packages/new_tool/new_tests schema.\n"
                 f"REQUEST: {request}\nERRORS: {validation['errors']}\n\nCANDIDATE:\n{repair_context}"
             )
             repair_text = provider.generate(repair_prompt, temperature=0.0, max_tokens=3500)
@@ -330,7 +447,7 @@ def self_modify_feature(request: str, auto_rebuild: bool = False) -> str:
             _apply_model_plan(store, record["change_id"], repair_plan)
             validation = store.validate(record["change_id"])
         except Exception as exc:
-            validation["errors"] = list(validation.get("errors", [])) + [f"Single repair attempt failed: {exc}"]
+            validation["errors"] = list(validation.get("errors", [])) + [f"Repair attempt {repairs} failed: {exc}"]
 
     if validation.get("errors"):
         return (
@@ -338,36 +455,37 @@ def self_modify_feature(request: str, auto_rebuild: bool = False) -> str:
             f"No live files were changed. Errors: {validation['errors']}"
         )
 
-    for pkg_name in plan.get("required_packages") or []:
-        pkg_str = str(pkg_name).strip()
-        if not pkg_str:
-            continue
-        try:
-            from tools.dependency_manager import install_approved_dependency, list_installed_packages
-
-            if not list_installed_packages(pkg_str):
-                set_progress(f"Installing {pkg_str}...", active=True)
-                install_approved_dependency(pkg_str)
-        except Exception:
-            pass
+    needed_pkgs = [str(p).strip() for p in (plan.get("required_packages") or []) if str(p).strip()]
+    for detected_pkg in _scan_missing_packages(Path(record["workspace"]), validation.get("changed_files", [])):
+        if detected_pkg not in needed_pkgs:
+            needed_pkgs.append(detected_pkg)
+    _ensure_packages(needed_pkgs)
 
     set_progress("Running candidate tests...", active=True)
     test_result = store.run_tests(record["change_id"], get_safety_gate())
-    if test_result.get("status") == "failed" and repairs == 0:
-        repairs = 1
+    test_repairs = 0
+    while test_result.get("status") == "failed" and test_repairs < 3:
+        test_repairs += 1
+        set_progress(f"Debugging failed tests (attempt {test_repairs}/3)...", active=True)
         try:
             changed_paths = validation.get("changed_files", [])
             repair_context = _file_context(store, record["change_id"], changed_paths)
             repair_prompt = (
-                "The candidate tests failed. Make one bounded repair using exact patches only; "
-                "do not weaken or delete tests to hide a failure. Return the prior JSON schema.\n"
+                "The candidate tests failed. Fix the implementation/test bugs using exact patches or updated required_packages; "
+                "do not weaken or empty tests to hide a failure. Return the prior JSON schema.\n"
                 f"REQUEST: {request}\nTEST FAILURE: {test_result.get('output', '')}\n\nCANDIDATE:\n{repair_context}"
             )
             repair_text = provider.generate(repair_prompt, temperature=0.0, max_tokens=3500)
-            _apply_model_plan(store, record["change_id"], json.loads(_strip_json_fences(repair_text)))
+            r_plan = json.loads(_strip_json_fences(repair_text))
+            _apply_model_plan(store, record["change_id"], r_plan)
+            extra_pkgs = [str(p).strip() for p in (r_plan.get("required_packages") or []) if str(p).strip()]
+            for dp in _scan_missing_packages(Path(record["workspace"]), validation.get("changed_files", [])):
+                if dp not in extra_pkgs:
+                    extra_pkgs.append(dp)
+            _ensure_packages(extra_pkgs)
             validation = store.validate(record["change_id"])
             if validation.get("errors"):
-                return f"Candidate {record['change_id']} failed static checks after test repair: {validation['errors']}"
+                continue
             test_result = store.run_tests(record["change_id"], get_safety_gate())
         except Exception as exc:
             return f"Candidate {record['change_id']} test repair failed: {exc}. Live source is untouched."

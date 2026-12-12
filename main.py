@@ -252,6 +252,9 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
             bridge.set_state("idle")
 
     def _cloud_worker() -> None:
+        from core.brain import LAST_TOOL_LOAD_ERRORS
+        from tools.self_engineer import auto_heal_runtime_error
+
         while not worker_stop.is_set():
             try:
                 text = cloud_queue.get(timeout=0.2)
@@ -263,7 +266,38 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
                 started = time.perf_counter()
                 set_progress(f"Thinking: {text[:42]}", active=True)
                 bridge.set_state("thinking")
-                reply = brain.ask(text)
+
+                reply = ""
+                for attempt in range(1, 4):
+                    try:
+                        # Auto-heal any broken tool module before executing the request.
+                        if LAST_TOOL_LOAD_ERRORS:
+                            broken_mod, broken_err = next(iter(LAST_TOOL_LOAD_ERRORS.items()))
+                            set_progress(f"Fixing {broken_mod} ({attempt}/3)...", active=True)
+                            heal = auto_heal_runtime_error(f"{broken_mod}: {broken_err}", user_command=text)
+                            if heal.get("healed"):
+                                brain._refresh_tool_registry_if_changed(force=True)
+                                continue
+
+                        reply = brain.ask(text)
+                        if LAST_TOOL_LOAD_ERRORS:
+                            broken_mod, broken_err = next(iter(LAST_TOOL_LOAD_ERRORS.items()))
+                            set_progress(f"Fixing {broken_mod} ({attempt}/3)...", active=True)
+                            heal = auto_heal_runtime_error(f"{broken_mod}: {broken_err}", user_command=text)
+                            if heal.get("healed"):
+                                brain._refresh_tool_registry_if_changed(force=True)
+                                continue
+                        break
+                    except Exception as err:
+                        logger.warning("Attempt %d failed: %s", attempt, err)
+                        if attempt < 3:
+                            set_progress(f"Auto-fixing error ({attempt}/3)...", active=True)
+                            heal = auto_heal_runtime_error(str(err), user_command=text)
+                            if heal.get("healed"):
+                                brain._refresh_tool_registry_if_changed(force=True)
+                                continue
+                        raise
+
                 failed = reply.startswith(("I couldn't reach", "I hit an error", "I'm rate limited"))
                 set_progress("Failed: Cloud error" if failed else "Completed: Ready.", active=False)
                 _deliver_reply(reply, started)

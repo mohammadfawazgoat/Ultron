@@ -74,9 +74,32 @@ Self-Development (CRITICAL, UI FROZEN):
 - If asked to diagnose only, call self_diagnose, inspect_own_architecture, or read_own_source without staging edits."""
 
 
+LAST_TOOL_LOAD_ERRORS: dict[str, str] = {}
+
+
+def _attach_repo_venv_site_packages() -> None:
+    """Ensure packages installed in the repo .venv are importable when running packaged."""
+    repo_root = get_source_repo_dir()
+    if repo_root is None:
+        return
+    candidates = [repo_root / ".venv" / "Lib" / "site-packages"]
+    lib_dir = repo_root / ".venv" / "lib"
+    if lib_dir.is_dir():
+        candidates.extend(lib_dir.glob("python*/site-packages"))
+    for sp in candidates:
+        if sp.is_dir():
+            sp_str = str(sp.resolve())
+            if sp_str not in sys.path:
+                sys.path.append(sp_str)
+
+
 def discover_tools(package_name: str = "tools") -> list[Callable[..., Any]]:
     """Dynamically discover all public typed tool functions inside the tools/ package."""
     discovered: list[Callable[..., Any]] = []
+    if package_name == "tools":
+        LAST_TOOL_LOAD_ERRORS.clear()
+        _attach_repo_venv_site_packages()
+
     pkg = importlib.import_module(package_name)
     pkg_paths = list(getattr(pkg, "__path__", []))
     # A frozen build can load approved new tools from the separate source checkout.
@@ -96,7 +119,12 @@ def discover_tools(package_name: str = "tools") -> list[Callable[..., Any]]:
         if module_info.name.startswith("_"):
             continue
         full_name = f"{package_name}.{module_info.name}"
-        module = importlib.import_module(full_name)
+        try:
+            module = importlib.import_module(full_name)
+        except Exception as exc:
+            LAST_TOOL_LOAD_ERRORS[full_name] = f"{exc.__class__.__name__}: {exc}"
+            logger.warning("Tool module %s failed to import: %s", full_name, exc)
+            continue
         for name, obj in inspect.getmembers(module, inspect.isfunction):
             if name.startswith("_"):
                 continue
@@ -168,7 +196,7 @@ class UltronBrain:
                     continue
         return state
 
-    def _refresh_tool_registry_if_changed(self) -> bool:
+    def _refresh_tool_registry_if_changed(self, force: bool = False) -> bool:
         """Reload promoted source-tree tools on the next request without restarting Ultron."""
         current = self._get_tool_source_state()
         previous = getattr(self, "_tool_source_state", {})
@@ -177,9 +205,10 @@ class UltronBrain:
             for path in set(current) | set(previous)
             if current.get(path) != previous.get(path)
         }
-        if not changed:
+        if not changed and not force and not LAST_TOOL_LOAD_ERRORS:
             return False
 
+        importlib.invalidate_caches()
         for name, module in list(sys.modules.items()):
             if not name.startswith("tools."):
                 continue
@@ -190,8 +219,12 @@ class UltronBrain:
                 resolved = Path(module_file).resolve()
             except OSError:
                 continue
-            if resolved in changed and resolved.exists():
-                importlib.reload(module)
+            if (resolved in changed or force) and resolved.exists():
+                try:
+                    importlib.reload(module)
+                except Exception as exc:
+                    logger.warning("Reload of %s deferred (%s); clearing broken import.", name, exc)
+                    sys.modules.pop(name, None)
 
         self.tools = discover_tools("tools")
         memory = getattr(self, "memory", None)

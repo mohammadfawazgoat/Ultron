@@ -87,6 +87,85 @@ class SelfThinkingRoutingTests(unittest.TestCase):
         self.assertTrue(any(m.startswith("Working:") for m in seen))
         self.assertTrue(any(m.startswith("Completed:") for m in seen))
 
+    def test_discover_tools_isolates_broken_tool_module(self) -> None:
+        import sys
+        import tempfile
+        from pathlib import Path
+        from core import brain
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pkg_dir = Path(tmp) / "fake_tools_pkg"
+            pkg_dir.mkdir()
+            (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+            (pkg_dir / "good_mod.py").write_text(
+                'def healthy_tool() -> str:\n    """Return ok."""\n    return "ok"\n',
+                encoding="utf-8",
+            )
+            (pkg_dir / "broken_mod.py").write_text(
+                "import nonexistent_pkg_for_test_12345\n",
+                encoding="utf-8",
+            )
+            sys.path.insert(0, tmp)
+            try:
+                loaded = brain.discover_tools("fake_tools_pkg")
+                names = [fn.__name__ for fn in loaded]
+                self.assertIn("healthy_tool", names)
+                self.assertIn("fake_tools_pkg.broken_mod", brain.LAST_TOOL_LOAD_ERRORS)
+                self.assertIn(
+                    "nonexistent_pkg_for_test_12345",
+                    brain.LAST_TOOL_LOAD_ERRORS["fake_tools_pkg.broken_mod"],
+                )
+            finally:
+                for mod_name in list(sys.modules):
+                    if mod_name == "fake_tools_pkg" or mod_name.startswith("fake_tools_pkg."):
+                        sys.modules.pop(mod_name, None)
+                if tmp in sys.path:
+                    sys.path.remove(tmp)
+
+    def test_scan_missing_packages_maps_docx_and_pypdf(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from tools import self_engineer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tools_dir = root / "tools"
+            tools_dir.mkdir()
+            (tools_dir / "sample_pdf.py").write_text(
+                "import pypdf\nfrom docx import Document\n",
+                encoding="utf-8",
+            )
+            with patch("tools.self_engineer.importlib.util.find_spec", return_value=None):
+                missing = self_engineer._scan_missing_packages(root, ["tools/sample_pdf.py"])
+            self.assertEqual(missing, ["python-docx", "pypdf"])
+
+    def test_auto_heal_runtime_error_installs_missing_package(self) -> None:
+        from unittest.mock import patch
+        from tools import self_engineer
+
+        with patch(
+            "tools.dependency_manager.install_approved_dependency",
+            return_value={"status": "installed", "package": "python-docx"},
+        ) as mock_install:
+            result = self_engineer.auto_heal_runtime_error(
+                "No module named 'docx'",
+                user_command="convert report.pdf to word",
+            )
+        mock_install.assert_called_once_with("python-docx")
+        self.assertTrue(result.get("healed"))
+        self.assertEqual(result.get("action"), "installed_dependency")
+        self.assertEqual(result.get("package"), "python-docx")
+
+    def test_pdf_to_word_loads_with_venv_site_packages(self) -> None:
+        import importlib
+        from core import brain
+
+        brain._attach_repo_venv_site_packages()
+        mod = importlib.import_module("tools.pdf_to_word")
+        self.assertTrue(hasattr(mod, "convert_pdf_to_word"))
+
+
 
 if __name__ == "__main__":
     unittest.main()
