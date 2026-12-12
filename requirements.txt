@@ -1,0 +1,20 @@
+google-genai
+pydantic
+python-dotenv
+psutil
+pyautogui
+pyperclip
+pygetwindow
+pywin32; sys_platform == "win32"
+rich
+PySide6
+sounddevice
+numpy
+soundfile
+openwakeword
+faster-whisper
+kokoro-onnx
+piper-tts
+pyttsx3
+pillow
+pyinstaller

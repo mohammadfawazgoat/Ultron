@@ -1,0 +1,390 @@
+"""Ultron Desktop AI Voice Assistant entry point."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import queue
+import sys
+import threading
+import time
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+
+from core.brain import UltronBrain
+from core.memory import MemoryStore
+from core.paths import ensure_user_data_dirs, get_logs_dir, get_user_data_dir, load_settings, load_user_env
+from core.phrases import is_stop_speech, normalize_text
+from core.safety import get_safety_gate
+
+logger = logging.getLogger("ultron.main")
+
+
+def _setup_logging() -> None:
+    ensure_user_data_dirs()
+    log_file = get_logs_dir() / "ultron.log"
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(name)s] %(levelname)s: %(message)s",
+        handlers=[
+            logging.FileHandler(log_file, encoding="utf-8"),
+        ],
+    )
+
+
+def run_text_mode(once_query: str | None = None) -> int:
+    """Run Ultron in interactive rich terminal CLI mode (--text)."""
+    from core.intents import try_local_intent
+
+    console = Console()
+    memory = MemoryStore()
+    brain = UltronBrain(memory=memory)
+    gate = get_safety_gate()
+    gate.set_mode("cli")
+    settings = load_settings()
+    gate.set_safe_mode(bool(settings.get("safe_mode", True)))
+
+    console.print(
+        Panel.fit(
+            f"[bold red]ULTRON[/bold red] CLI Mode\n"
+            f"Data Dir: [cyan]{get_user_data_dir()}[/cyan]\n"
+            f"API Key : [{'green' if brain.is_configured else 'yellow'}]"
+            f"{'Configured' if brain.is_configured else 'Not set (set GEMINI_API_KEY in .env)'}[/]\n"
+            f"Tools   : [bold]{len(brain.tools)}[/bold] loaded  |  "
+            f"Commands: [dim]/tools, /stats, /history, /clear, /quit[/dim]",
+            border_style="red",
+        )
+    )
+
+    def _handle_line(line: str) -> bool:
+        cmd = line.strip()
+        if not cmd:
+            return True
+        lowered = cmd.lower()
+        if lowered in {"/quit", "/exit", "quit", "exit"}:
+            return False
+        if lowered == "/tools":
+            table = Table(title="Registered Ultron Tools")
+            table.add_column("Tool", style="cyan")
+            table.add_column("Module", style="dim")
+            table.add_column("Description")
+            for item in brain.list_tools():
+                table.add_row(item["name"], item["module"], item["summary"])
+            console.print(table)
+            return True
+        if lowered == "/stats":
+            from tools.system_ops import get_system_stats
+
+            console.print(get_system_stats())
+            return True
+        if lowered == "/history":
+            for msg in memory.get_recent_messages(limit=10):
+                console.print(f"[bold]{msg['role']}[/bold]: {msg['content']}")
+            return True
+        if lowered == "/clear":
+            brain.reset_chat()
+            console.print("[yellow]Conversation history cleared.[/yellow]")
+            return True
+
+        reply = try_local_intent(cmd)
+        if reply is not None:
+            brain.record_turn(cmd, reply)
+        else:
+            reply = brain.ask(cmd)
+        console.print(Panel(reply, title="Ultron", border_style="red"))
+        return True
+
+    try:
+        if once_query is not None:
+            _handle_line(once_query)
+            return 0
+
+        while True:
+            try:
+                user_input = console.input("[bold cyan]You>[/bold cyan] ")
+            except (EOFError, KeyboardInterrupt):
+                console.print("\n[dim]Shutting down Ultron CLI.[/dim]")
+                break
+            if not _handle_line(user_input):
+                break
+    finally:
+        memory.close()
+    return 0
+
+
+def run_ui_demo_mode(auto_close_ms: int | None = None) -> int:
+    """Launch the QML Orb + SettingsDrawer with simulated RMS levels (--ui-demo)."""
+    from PySide6.QtWidgets import QApplication
+    from ui.app import launch_hud
+    from ui.bridge import AudioBridge
+
+    _app = QApplication.instance() or QApplication([])
+    bridge = AudioBridge()
+    return launch_hud(bridge, demo_mode=True, auto_close_ms=auto_close_ms)
+
+
+def run_desktop_mode(auto_close_ms: int | None = None) -> int:
+    """Launch the full Ultron desktop app (tray + QML orb + voice listener + TTS)."""
+    from PySide6.QtWidgets import QApplication
+    from core.intents import try_local_intent
+    from ui.app import launch_hud
+    from ui.bridge import AudioBridge
+    from voice.listener import VoiceListener, has_microphone
+    from voice.speaker import VoiceSpeaker
+
+    _app = QApplication.instance() or QApplication([])
+    memory = MemoryStore()
+    brain = UltronBrain(memory=memory)
+    bridge = AudioBridge()
+    gate = get_safety_gate()
+    gate.set_mode("gui")
+    gate.set_gui_callback(bridge.trigger_confirmation_modal)
+
+    speaker = VoiceSpeaker(
+        voice=bridge.ttsVoice,
+        on_level=bridge.set_level,
+        on_state=bridge.set_state,
+    )
+
+    command_queue: queue.Queue[str | None] = queue.Queue(maxsize=8)
+    worker_stop = threading.Event()
+    dedupe_lock = threading.Lock()
+    last_voice_norm = ""
+    last_voice_ts = 0.0
+
+    def _process_command(text: str) -> None:
+        cleaned = text.strip()
+        if not cleaned:
+            return
+
+        # Voice mute is a hold state, not a normal local command. It ignores
+        # every directive until an unmute phrase restores the voice path.
+        ui_reply = bridge.try_ui_voice_command(cleaned)
+        if ui_reply is not None:
+            norm = normalize_text(cleaned)
+            if norm in {
+                "mute", "mute ultron", "mute yourself", "mute your voice",
+                "mute speech", "mute voice", "be quiet", "shut up", "silence",
+                "silence yourself", "go silent", "quiet mode",
+            }:
+                bridge.set_reply_text(ui_reply)
+                bridge.set_state("idle")
+                return
+            if norm in {
+                "unmute", "on mute", "unmute ultron", "unmute yourself",
+                "unmute your voice", "unmute speech", "unmute voice",
+                "speak again", "talk again", "voice on",
+            }:
+                bridge.set_reply_text(ui_reply)
+                bridge.set_state("idle")
+                if bridge.ttsEnabled:
+                    speaker.speak_async(ui_reply)
+                return
+
+        if bridge.voiceMuted:
+            logger.debug("Ignored command while voice muted: %r", cleaned)
+            return
+
+        # Bare "stop" interrupts TTS immediately and never reaches the cloud.
+        if is_stop_speech(cleaned):
+            speaker.stop()
+            bridge.set_state("idle")
+            return
+
+        if gate.has_pending():
+            lowered = cleaned.lower()
+            words = set(lowered.split())
+            if words & {"yes", "allow", "confirm", "approve", "proceed", "y", "ok"}:
+                bridge.resolveConfirmation("", True)
+                return
+            if words & {"no", "deny", "cancel", "abort", "n", "stop"}:
+                bridge.resolveConfirmation("", False)
+                return
+
+        try:
+            command_queue.put_nowait(cleaned)
+        except queue.Full:
+            # Drop stale oldest item so the newest command never gets locked out.
+            try:
+                command_queue.get_nowait()
+                command_queue.task_done()
+            except queue.Empty:
+                pass
+            try:
+                command_queue.put_nowait(cleaned)
+            except queue.Full:
+                bridge.set_reply_text("Still working on the previous request...")
+
+    def _process_voice_command(text: str) -> None:
+        nonlocal last_voice_norm, last_voice_ts
+        # Deduplicate rapid repeat transcripts caused by mic tail/barge-in within 1.8s.
+        norm_key = " ".join(text.lower().split())
+        now_t = time.monotonic()
+        with dedupe_lock:
+            if norm_key == last_voice_norm and (now_t - last_voice_ts) < 1.8 and not is_stop_speech(text):
+                logger.debug("Ignored rapid duplicate voice command: %r", text)
+                return
+            last_voice_norm = norm_key
+            last_voice_ts = now_t
+
+        # Let a new user command interrupt TTS. The listener filters transcripts
+        # matching recent spoken chunks to avoid self-triggering on speaker echo.
+        if speaker.is_speaking and not is_stop_speech(text):
+            if listener.is_tts_echo(text):
+                logger.debug("Ignored Ultron's own speech transcript: %r", text)
+                return
+            speaker.stop()
+            bridge.set_state("thinking")
+        _process_command(text)
+
+    def _command_worker() -> None:
+        while not worker_stop.is_set():
+            try:
+                text = command_queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            if text is None:
+                break
+
+            try:
+                command_started = time.perf_counter()
+                bridge.set_transcript(text)
+                bridge.set_state("thinking")
+                handled_locally = False
+                reply = bridge.try_ui_voice_command(text)
+                if reply is not None:
+                    handled_locally = True
+                if reply is None:
+                    reply = try_local_intent(text)
+                    if reply is not None:
+                        handled_locally = True
+                if reply is None:
+                    reply = brain.ask(text)
+                elif handled_locally:
+                    brain.record_turn(text, reply)
+                bridge.set_reply_text(reply)
+                logger.info("Command response ready in %.2fs", time.perf_counter() - command_started)
+                bridge.add_log(f"Ultron: {reply[:80]}")
+
+                if bridge.ttsEnabled and reply:
+                    speaker.speak_async(reply)
+                else:
+                    bridge.set_state("idle")
+            except Exception as exc:
+                logger.exception("Command processing failed")
+                bridge.set_reply_text(f"Something went wrong: {exc}")
+                bridge.set_state("idle")
+            finally:
+                command_queue.task_done()
+
+    worker = threading.Thread(target=_command_worker, name="UltronCommandWorker", daemon=True)
+    worker.start()
+
+    listener = VoiceListener(
+        on_command=_process_voice_command,
+        on_level=bridge.set_level,
+        on_state=bridge.set_state,
+        on_wake=lambda: bridge.set_reply_text("Listening... speak your command."),
+        has_pending_confirm=gate.has_pending,
+        is_speaking=lambda: speaker.is_speaking,
+        recent_speech=lambda: speaker.recent_speech_text,
+        on_ready=lambda: bridge.set_reply_text(
+            "Hands-free voice online. Speak naturally."
+            if bridge.alwaysListen
+            else f"Wake word online. Say '{bridge.wakeWord.replace('_', ' ')}' + a command—no mic click needed."
+        ),
+        wake_word=bridge.wakeWord,
+        always_listen=bridge.alwaysListen,
+        whisper_model=str(load_settings().get("whisper_model", "tiny.en")),
+    )
+    mic_ok = has_microphone()
+    bridge.set_mic_available(mic_ok)
+    bridge.set_command_handler(_process_command)
+    bridge.set_api_key_handler(brain.refresh_client)
+    bridge.set_model_handler(brain.set_model)
+    bridge.set_voice_config_handler(
+        lambda wake, voice: (listener.set_wake_word(wake), speaker.set_voice(voice))
+    )
+    bridge.set_listen_handler(listener.trigger_listen if mic_ok else None)
+    bridge.set_always_listen_handler(listener.set_always_listen)
+    bridge.set_speech_stop_handler(speaker.stop)
+
+    if not brain.is_configured:
+        bridge.set_reply_text(
+            "Welcome to Ultron. Click ⚙ to enter your GEMINI_API_KEY, or type below."
+        )
+    elif not mic_ok:
+        bridge.set_reply_text(
+            "No microphone detected — text command bar active. Type below to talk to Ultron."
+        )
+
+    def _on_ready() -> None:
+        if mic_ok:
+            listener.start()
+        # Warm the CPU TTS model in the background after the HUD is visible.
+        warm_timer = threading.Timer(2.0, speaker.warm_up)
+        warm_timer.daemon = True
+        warm_timer.start()
+
+    def _on_cleanup() -> None:
+        worker_stop.set()
+        try:
+            command_queue.put_nowait(None)
+        except queue.Full:
+            pass
+        listener.stop()
+        speaker.stop()
+        memory.close()
+
+    return launch_hud(
+        bridge,
+        demo_mode=False,
+        on_ready=_on_ready,
+        on_cleanup=_on_cleanup,
+        auto_close_ms=auto_close_ms,
+    )
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Ultron Desktop AI Voice Assistant")
+    parser.add_argument(
+        "--text",
+        action="store_true",
+        help="Run in terminal CLI mode without audio or GUI",
+    )
+    parser.add_argument(
+        "--ui-demo",
+        action="store_true",
+        help="Launch QML Orb & SettingsDrawer in animated demo mode",
+    )
+    parser.add_argument(
+        "--once",
+        type=str,
+        default=None,
+        help="Run a single query/slash-command in --text mode and exit",
+    )
+    parser.add_argument(
+        "--demo-ms",
+        type=int,
+        default=None,
+        help="Auto-close GUI after N milliseconds (useful for smoke tests)",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    load_user_env()
+    _setup_logging()
+    args = parse_args(argv)
+
+    if args.text:
+        return run_text_mode(once_query=args.once)
+    if args.ui_demo:
+        return run_ui_demo_mode(auto_close_ms=args.demo_ms)
+    return run_desktop_mode(auto_close_ms=args.demo_ms)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

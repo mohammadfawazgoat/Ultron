@@ -1,0 +1,29 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Secrets and local user data
+.env
+.env.*
+*.db
+*.sqlite3
+logs/
+
+# Build outputs
+build/
+build_new/
+dist/
+dist_new/
+output/
+*.spec.bak
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local-only assets and models
+*.lnk
