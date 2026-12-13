@@ -18,6 +18,12 @@ datas = [
     ("themes/*.json", "themes"),
     ("assets/*", "assets"),
     ("tools/*.py", "tools"),
+    ("core/*.py", "core"),
+    ("voice/*.py", "voice"),
+    ("main.py", "."),
+    ("requirements.txt", "."),
+    ("GEMINI.md", "."),
+    ("ultron.spec", "."),
 ]
 
 for pkg in (

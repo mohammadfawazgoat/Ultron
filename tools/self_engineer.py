@@ -25,6 +25,7 @@ from core.coding_providers import CodeProviderError, get_coding_provider
 from core.dev_changelog import append_development_event
 from core.progress import set_progress
 from core.paths import (
+    get_bundle_dir,
     get_logs_dir,
     get_source_repo_dir,
     load_settings,
@@ -53,8 +54,16 @@ def _require_repo_root() -> Path:
     return root.resolve()
 
 
+def _require_inspect_root() -> Path:
+    """Return source checkout when present, else bundled read-only runtime assets directory."""
+    repo = get_source_repo_dir()
+    if repo is not None:
+        return repo.resolve()
+    return get_bundle_dir().resolve()
+
+
 def _resolve_read_file(relative_path: str) -> Path:
-    root = _require_repo_root()
+    root = _require_inspect_root()
     rel = relative_path.strip().lstrip("/\\").replace("\\", "/")
     if not rel or ".." in Path(rel).parts:
         raise ValueError("Specify a safe repository-relative source path.")
@@ -74,7 +83,7 @@ def list_own_source_files() -> list[str]:
         Sorted repository-relative source paths. Listing a UI or protected file
         does not grant permission to edit it; autonomous edit policy is backend-only.
     """
-    return list(get_codebase_index(_require_repo_root()).project_files)
+    return list(get_codebase_index(_require_inspect_root()).project_files)
 
 
 def read_own_source(relative_path: str, start_line: int = 1, end_line: int = 180) -> str:
@@ -116,7 +125,7 @@ def inspect_own_architecture(query: str = "") -> dict[str, Any]:
     from core.brain import LAST_TOOL_LOAD_ERRORS
     from core.capabilities import get_live_capabilities
 
-    idx = get_codebase_index(_require_repo_root())
+    idx = get_codebase_index(_require_inspect_root())
     caps = get_live_capabilities(query="", include_retired=False, refresh=False)
     active_count = sum(1 for c in caps if c.get("status") == "active")
     overview = idx.get_overview(capability_count=active_count, load_errors=LAST_TOOL_LOAD_ERRORS)
@@ -135,7 +144,7 @@ def inspect_module_architecture(module_or_path: str) -> dict[str, Any]:
     Returns:
         Detailed AST module breakdown including symbols, project_imports, and imported_by dependents.
     """
-    idx = get_codebase_index(_require_repo_root())
+    idx = get_codebase_index(_require_inspect_root())
     return idx.inspect_module(module_or_path)
 
 
@@ -149,7 +158,7 @@ def locate_implementation(feature_or_symbol: str, limit: int = 10) -> list[dict[
     Returns:
         Ranked list of matching modules with matched symbols, signatures, and dependency edges.
     """
-    idx = get_codebase_index(_require_repo_root())
+    idx = get_codebase_index(_require_inspect_root())
     return idx.locate_implementation(feature_or_symbol, limit=limit)
 
 
@@ -161,7 +170,7 @@ def audit_codebase_health() -> dict[str, Any]:
     """
     from core.brain import LAST_TOOL_LOAD_ERRORS
 
-    idx = get_codebase_index(_require_repo_root())
+    idx = get_codebase_index(_require_inspect_root())
     return idx.audit_health(load_errors=LAST_TOOL_LOAD_ERRORS)
 
 
@@ -182,7 +191,7 @@ def query_architecture_knowledge(
     """
     store = ArchitectureKnowledgeStore()
     try:
-        idx = get_codebase_index(_require_repo_root())
+        idx = get_codebase_index(_require_inspect_root())
         store.sync_with_codebase(idx)
         return store.retrieve_relevant(query=query, category=category, limit=limit)
     finally:
@@ -208,7 +217,7 @@ def record_architecture_knowledge(
     """
     store = ArchitectureKnowledgeStore()
     try:
-        idx = get_codebase_index(_require_repo_root())
+        idx = get_codebase_index(_require_inspect_root())
         return store.record(
             title=title,
             content=content,
@@ -230,7 +239,7 @@ def search_own_code(query: str, limit: int = 25) -> list[str]:
     Returns:
         Repository-relative matching lines.
     """
-    return get_codebase_index(_require_repo_root()).search_code(query, limit=limit)
+    return get_codebase_index(_require_inspect_root()).search_code(query, limit=limit)
 
 
 _IMPORT_TO_PYPI = {

@@ -1,4 +1,4 @@
-"""System monitoring, audio/display controls, screenshots, media keys, and clipboard tools."""
+"""System monitoring, audio/display controls, desktop screen vision (`inspect_screen`), screenshots, media keys, and clipboard tools."""
 
 from __future__ import annotations
 

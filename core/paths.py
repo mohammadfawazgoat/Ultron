@@ -69,8 +69,15 @@ def get_selfdev_dir() -> Path:
 
 def get_source_repo_dir() -> Path | None:
     """Locate the editable Ultron source repository root (works from source or packaged .exe)."""
+    if os.environ.get("ULTRON_NO_SOURCE_CHECKOUT", "").strip().lower() in {"1", "true", "yes"}:
+        return None
+    if os.environ.get("ULTRON_STANDALONE", "").strip().lower() in {"1", "true", "yes"}:
+        return None
+
     override = os.environ.get("ULTRON_REPO_DIR", "").strip()
     if override:
+        if override.lower() in {"none", "null", "disabled"}:
+            return None
         p = Path(override).expanduser().resolve()
         if (p / "main.py").is_file() and (p / "tools").is_dir():
             return p

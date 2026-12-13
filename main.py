@@ -38,10 +38,16 @@ def _setup_logging() -> None:
 
 def run_text_mode(once_query: str | None = None) -> int:
     """Run Ultron in interactive rich terminal CLI mode (--text)."""
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     prefer_editable_source_checkout()
     from core.intents import try_local_intent
 
-    console = Console()
+    console = Console(force_terminal=False) if (sys.stdout is None or not sys.stdout.isatty()) else Console()
     memory = MemoryStore()
     brain = UltronBrain(memory=memory)
     gate = get_safety_gate()

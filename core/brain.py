@@ -29,7 +29,7 @@ from core.capabilities import (
 from core.codebase import get_codebase_index
 from core.improvement import start_scheduler_from_settings
 from core.memory import MemoryStore
-from core.paths import get_api_key, get_source_repo_dir, load_settings, save_settings
+from core.paths import get_api_key, get_bundle_dir, get_source_repo_dir, load_settings, save_settings
 
 logger = logging.getLogger("ultron.brain")
 
@@ -55,8 +55,8 @@ Personality & Output Calibration:
 
 Codebase Understanding & Capability Awareness (CRITICAL):
 - NEVER guess or answer architecture or capability questions from memory or short summary counters.
-- When asked about your architecture, modules, entry point, LLM engine, capability discovery, memory, or implementation locations, call `inspect_own_architecture`, `inspect_module_architecture`, `locate_implementation`, `read_own_source`, or `query_architecture_knowledge` to inspect the real codebase.
-- When asked what capabilities/tools you have, call `list_capabilities()` (and `get_capability_details` if full schemas are needed) so your answer reflects the live dynamic registry, exact module files, dependencies, and availability statuses — never summarize only a subset unless requested.
+- When asked about your architecture, modules, entry point, LLM engine, capability discovery, memory, or where any feature/function (such as `inspect_screen`) is implemented, call `inspect_own_architecture`, `inspect_module_architecture`, `locate_implementation`, `read_own_source`, or `query_architecture_knowledge` and verify the exact module and file path before naming it — NEVER guess or attribute a symbol to the wrong file.
+- When asked what capabilities/tools you have, call `list_capability_modules()` (and `list_capabilities` / `get_capability_details` for schemas) so you report the EXACT module count and list EVERY module individually with zero merged headings or omitted tools.
 
 Iterative Task Orchestration & Verification:
 - Break complex or multi-step goals into explicit ordered steps, decide which registered tools are needed, call them sequentially or iteratively, inspect every real tool result envelope (`status`, `output`, `error`, `duration_ms`, `context`), and verify final outcomes before claiming completion.
@@ -241,10 +241,11 @@ def discover_tools(package_name: str = "tools", force_source_reload: bool = Fals
 
     pkg = importlib.import_module(package_name)
     pkg_paths = list(getattr(pkg, "__path__", []))
-    # A frozen build can load approved new tools from the separate source checkout.
+    # A frozen build can load approved new tools from the separate source checkout,
+    # or from its own bundled _internal/tools directory when running standalone.
     if package_name == "tools":
-        repo_root = get_source_repo_dir()
-        external_tools = (repo_root / "tools") if repo_root is not None else None
+        base_root = get_source_repo_dir() or get_bundle_dir()
+        external_tools = (base_root / "tools") if base_root is not None else None
         if external_tools is not None and external_tools.is_dir():
             external_path = str(external_tools.resolve())
             normalized_paths = {str(Path(item).resolve()) for item in pkg_paths}
@@ -368,9 +369,13 @@ class UltronBrain:
         """Return modification stamps for dynamically loadable tool modules."""
         importlib.invalidate_caches()
         package = importlib.import_module("tools")
+        dirs = [Path(d) for d in getattr(package, "__path__", [])]
+        active_root = get_source_repo_dir() or get_bundle_dir()
+        bundle_tools = (active_root / "tools").resolve()
+        if bundle_tools.is_dir() and all(d.resolve() != bundle_tools for d in dirs if d.exists()):
+            dirs.insert(0, bundle_tools)
         state: dict[str, tuple[int, int]] = {}
-        for directory in getattr(package, "__path__", []):
-            root = Path(directory)
+        for root in dirs:
             if not root.is_dir():
                 continue
             for source in root.glob("*.py"):

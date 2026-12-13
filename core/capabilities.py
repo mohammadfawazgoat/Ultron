@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from core.memory import MemoryStore
-from core.paths import get_source_repo_dir
+from core.paths import get_bundle_dir, get_source_repo_dir
 
 logger = logging.getLogger("ultron.capabilities")
 
@@ -200,21 +200,29 @@ class CapabilityRegistry:
             except (OSError, TypeError):
                 line_no = getattr(getattr(function, "__code__", None), "co_firstlineno", None)
 
-            if file_path and self.repo_root is not None:
+            inspect_root = self.repo_root or get_bundle_dir().resolve()
+            if file_path:
                 try:
-                    relative = file_path.relative_to(self.repo_root).as_posix()
+                    relative = file_path.relative_to(inspect_root).as_posix()
                 except ValueError:
-                    relative = file_path.name
+                    relative = f"{module_name.replace('.', '/')}.py"
                 try:
                     version_hash = hashlib.sha256(file_path.read_bytes()).hexdigest()[:16]
                 except OSError:
                     pass
-                if relative.startswith("tools/"):
+                if self.repo_root is not None and relative.startswith("tools/"):
                     candidate_test = self.repo_root / "tests" / f"test_{file_path.stem}.py"
                     if candidate_test.is_file():
                         test_path = candidate_test.relative_to(self.repo_root).as_posix()
-            elif file_path:
-                relative = file_path.name
+            else:
+                cand_rel = f"{module_name.replace('.', '/')}.py"
+                cand_file = (inspect_root / cand_rel).resolve()
+                relative = cand_rel if cand_file.is_file() else module_name
+                if cand_file.is_file():
+                    try:
+                        version_hash = hashlib.sha256(cand_file.read_bytes()).hexdigest()[:16]
+                    except OSError:
+                        pass
 
             deps = _module_imports(function)
             third_party = [

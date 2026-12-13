@@ -516,7 +516,7 @@ class CodebaseIndex:
                     info = self.modules.get(p)
                     if info is not None:
                         assigned_paths.add(p)
-                        top_syms = [s.name for s in info.symbols if s.kind != "method" and not s.name.startswith("_")][:8]
+                        top_syms = [s.name for s in info.symbols if s.kind != "method" and not s.name.startswith("_")][:24]
                         entries.append(
                             {
                                 "path": info.path,

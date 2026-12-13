@@ -48,6 +48,60 @@ def list_capabilities(
     ]
 
 
+def list_capability_modules(include_retired: bool = False) -> dict[str, Any]:
+    """Return every active capability module grouped with exact counts and all tools inside it.
+
+    Use this when summarizing or listing all currently available capabilities by module so no module
+    or tool function is omitted or accidentally merged.
+
+    Args:
+        include_retired: Include retired capabilities if any exist.
+
+    Returns:
+        Dictionary with exact total_modules, total_active_capabilities, total_unavailable, and per-module tool lists.
+    """
+    records = get_live_capabilities(query="", include_retired=include_retired, refresh=True)
+    grouped: dict[str, dict[str, Any]] = {}
+    active_count = 0
+    unavailable_count = 0
+
+    for rec in records:
+        status = str(rec.get("status", "active"))
+        if status == "active":
+            active_count += 1
+        elif status == "unavailable":
+            unavailable_count += 1
+        mod = str(rec.get("module", "unknown"))
+        impl = str(rec.get("implementation", "")) or mod.replace(".", "/") + ".py"
+        bucket = grouped.setdefault(
+            mod,
+            {
+                "module": mod,
+                "implementation": impl,
+                "tool_count": 0,
+                "tools": [],
+            },
+        )
+        bucket["tool_count"] += 1
+        bucket["tools"].append(
+            {
+                "name": rec.get("name") or str(rec.get("id", "")).split(".")[-1],
+                "id": rec.get("id", ""),
+                "description": rec.get("description", ""),
+                "status": status,
+                "permissions": rec.get("permissions", ""),
+            }
+        )
+
+    modules_list = sorted(grouped.values(), key=lambda m: str(m["module"]))
+    return {
+        "total_modules": len(modules_list),
+        "total_active_capabilities": active_count,
+        "total_unavailable": unavailable_count,
+        "modules": modules_list,
+    }
+
+
 def get_capability_details(capability_id: str) -> dict[str, Any]:
     """Retrieve full schemas, dependencies, constraints, and implementation info for one capability.
 
@@ -57,7 +111,6 @@ def get_capability_details(capability_id: str) -> dict[str, Any]:
     Returns:
         Full capability metadata record or an error object if not registered.
     """
-    # Ensure registry reflects latest source state
     get_live_capabilities(query="", include_retired=True, refresh=True)
     registry = CapabilityRegistry()
     try:

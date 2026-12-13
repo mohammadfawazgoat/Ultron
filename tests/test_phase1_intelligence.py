@@ -200,6 +200,59 @@ class OrchestrationAndIntentTests(unittest.TestCase):
         if desktop.is_dir():
             self.assertEqual(_resolve_path("Desktop/phase1_probe.txt"), desktop / "phase1_probe.txt")
 
+    def test_capability_module_inventory_and_inspect_screen_lookup(self) -> None:
+        from tools.capability_catalog import list_capability_modules
+        from tools.self_engineer import inspect_own_architecture, locate_implementation
+
+        summary = list_capability_modules()
+        mods = {m["module"]: m for m in summary["modules"]}
+        self.assertEqual(summary["total_modules"], len(mods))
+        self.assertGreaterEqual(summary["total_modules"], 16)
+        self.assertIn("tools.math_utils", mods)
+        self.assertIn("tools.code_runner", mods)
+        self.assertIn("tools.dependency_manager", mods)
+        self.assertIn("tools.dev_changelog", mods)
+
+        arch = inspect_own_architecture()
+        desktop_sub = next(s for s in arch["subsystems"] if s["subsystem"] == "desktop_and_os")
+        sys_ops = next(m for m in desktop_sub["modules"] if m["path"] == "tools/system_ops.py")
+        self.assertIn("inspect_screen", sys_ops["key_symbols"])
+        hits = locate_implementation("inspect_screen")
+        self.assertEqual(hits[0]["path"], "tools/system_ops.py")
+
+    def test_standalone_inspection_fallback_and_restart_architecture_persistence(self) -> None:
+        from core.paths import get_source_repo_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            db_path = tmp_path / "persist.db"
+            m1 = MemoryStore(db_path)
+            s1 = ArchitectureKnowledgeStore(memory=m1)
+            s1.record(
+                title="Closure Restart Probe",
+                content="inspect_screen lives in tools/system_ops.py",
+                category="discovery",
+                related_modules=["tools/system_ops.py"],
+            )
+            m1.close()
+
+            # Simulate restart by opening a fresh MemoryStore & ArchitectureKnowledgeStore
+            m2 = MemoryStore(db_path)
+            try:
+                s2 = ArchitectureKnowledgeStore(memory=m2)
+                found = s2.retrieve_relevant("Closure Restart Probe", category="discovery")
+                self.assertEqual(len(found), 1)
+                self.assertIn("tools/system_ops.py", found[0]["related_modules"])
+            finally:
+                m2.close()
+
+            # Verify standalone mode cleanly disables source repo resolution while preserving bundle inspection
+            with mock.patch.dict(os.environ, {"ULTRON_NO_SOURCE_CHECKOUT": "1"}):
+                self.assertIsNone(get_source_repo_dir())
+                from tools.self_engineer import _require_inspect_root
+
+                self.assertTrue(_require_inspect_root().is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()
