@@ -520,6 +520,7 @@ def _self_modify_feature_impl(request: str, auto_rebuild: bool = False) -> str:
             code_err = str(exc)
 
     if not applied or all(str(item).startswith(("Rejected", "Could not")) for item in applied):
+        store.cleanup_empty_draft(record["change_id"])
         return f"Candidate {record['change_id']} could not apply edits after 4 attempts ({code_err}). Live source is untouched."
 
     def _validate_and_test_loop(max_val_repairs: int, max_test_repairs: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
@@ -705,6 +706,13 @@ def promote_self_change(change_id: str = "") -> dict[str, Any]:
     target_id = change_id.strip()
     if not target_id:
         awaiting = [c for c in store.list_changes() if c.get("status") == "awaiting_approval"]
+        try:
+            head_sha = store._git(store.repo_root, "rev-parse", "HEAD")
+            matching = [c for c in awaiting if c.get("base_sha") == head_sha]
+            if matching:
+                awaiting = matching
+        except Exception:
+            pass
         if not awaiting:
             return {"status": "error", "message": "No validated candidate awaiting approval."}
         target_id = str(awaiting[0]["change_id"])

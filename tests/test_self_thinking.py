@@ -337,6 +337,42 @@ class SelfThinkingRoutingTests(unittest.TestCase):
 
         self.assertEqual(heard, ["open notepad"])
 
+    def test_normalize_text_collapses_whisper_comma_repeats(self) -> None:
+        from core.phrases import normalize_text
+
+        self.assertEqual(normalize_text("Open settings, Open settings,"), "open settings")
+        self.assertEqual(normalize_text("Open Chrome, Open Chrome."), "open chrome")
+        self.assertEqual(normalize_text("Open Chrome, then search cats"), "open chrome then search cats")
+
+    def test_cleanup_empty_draft_removes_abandoned_worktree(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from core.selfdev import SelfDevelopmentStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            temp = Path(tmp)
+            repo = temp / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, capture_output=True, check=True)
+            for folder in ("core", "tools", "voice", "tests"):
+                (repo / folder).mkdir()
+                (repo / folder / "__init__.py").write_text('"""pkg"""\n', encoding="utf-8")
+            (repo / "main.py").write_text('"""entry"""\n', encoding="utf-8")
+            subprocess.run(["git", "add", "-A"], cwd=repo, capture_output=True, check=True)
+            subprocess.run(
+                ["git", "-c", "user.name=T", "-c", "user.email=t@e.invalid", "commit", "-m", "base"],
+                cwd=repo, capture_output=True, check=True,
+            )
+            store = SelfDevelopmentStore(repo, data_root=temp / "selfdev")
+            rec = store.create("Empty draft cleanup")
+            ws = Path(rec["workspace"])
+            self.assertTrue(ws.is_dir())
+            store.cleanup_empty_draft(rec["change_id"])
+            self.assertFalse(ws.exists())
+            self.assertEqual(store.get(rec["change_id"])["status"], "discarded")
+
+
 
 
 

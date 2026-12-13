@@ -23,6 +23,21 @@ class WebResearchParsingTests(unittest.TestCase):
         self.assertEqual(parser.results[0]["url"], "https://docs.python.org/3/library/pathlib.html")
         self.assertIn("filesystem paths", parser.results[0]["snippet"])
 
+    def test_extracts_ddg_lite_search_result_fields(self) -> None:
+        html = """
+        <table>
+          <tr><td><a rel="nofollow" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fpypi.org%2Fproject%2Fpypdf%2F" class="result-link">pypdf PyPI</a></td></tr>
+          <tr><td class="result-snippet">Pure-python PDF library.</td></tr>
+        </table>
+        """
+        parser = _SearchResultsParser()
+        parser.feed(html)
+        parser._finish_result()
+        self.assertEqual(len(parser.results), 1)
+        self.assertEqual(parser.results[0]["title"], "pypdf PyPI")
+        self.assertEqual(parser.results[0]["url"], "https://pypi.org/project/pypdf/")
+        self.assertIn("PDF library", parser.results[0]["snippet"])
+
     def test_decodes_provider_redirect_and_rejects_non_http_targets(self) -> None:
         target = "https://docs.python.org/3/"
         redirect = "https://duckduckgo.com/l/?uddg=" + quote(target, safe="")

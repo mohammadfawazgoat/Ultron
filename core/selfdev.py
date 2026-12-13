@@ -694,6 +694,24 @@ class SelfDevelopmentStore:
         self._save(record)
         return {"status": "rolled_back", "change_id": change_id, "commit": rollback_sha}
 
+    def cleanup_empty_draft(self, change_id: str) -> None:
+        """Silently remove an empty uncommitted draft worktree so failed planning does not leak branches."""
+        record = self.get(change_id)
+        if record.get("status") != "draft" or record.get("files"):
+            return
+        workspace = Path(record["workspace"])
+        try:
+            if workspace.exists():
+                self._git(self.repo_root, "worktree", "remove", "--force", str(workspace), timeout=60)
+        except Exception:
+            pass
+        try:
+            self._git(self.repo_root, "branch", "-D", record["branch"], timeout=30)
+        except Exception:
+            pass
+        record.update(status="discarded")
+        self._save(record)
+
     def discard(self, change_id: str, safety_gate: Any) -> dict[str, Any]:
         record = self.get(change_id)
         if record.get("status") in {"promoted", "rolled_back"}:

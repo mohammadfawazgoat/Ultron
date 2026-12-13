@@ -68,9 +68,14 @@ _GHOST_PHRASES = frozenset(
 
 
 def normalize_text(text: str) -> str:
-    """Lowercase, strip punctuation, and collapse whitespace for matching."""
-    lowered = text.strip().lower().replace("\u2019", "'").replace("'", "")
-    lowered = re.sub(r"[^\w\s%:/.-]+", " ", lowered)
+    """Lowercase, collapse Whisper comma-echo duplicates, strip punctuation, and normalize spaces."""
+    raw = text.strip().lower().replace("\u2019", "'").replace("'", "")
+    if "," in raw:
+        parts = [re.sub(r"[^\w\s%:/.-]+", " ", p).strip(" .") for p in raw.split(",")]
+        non_empty = [re.sub(r"\s+", " ", p).strip(" .") for p in parts if p.strip(" .")]
+        if len(non_empty) >= 2 and len(set(non_empty)) == 1:
+            raw = non_empty[0]
+    lowered = re.sub(r"[^\w\s%:/.-]+", " ", raw)
     return re.sub(r"\s+", " ", lowered).strip(" .")
 
 

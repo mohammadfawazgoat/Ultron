@@ -89,20 +89,21 @@ def scan_improvement_opportunities(focus: str = "") -> dict[str, Any]:
                     "priority": "medium",
                 }
             )
-        for match in _TODO_RE.finditer(text):
-            line_number = text.count("\n", 0, match.start()) + 1
-            line_text = text.splitlines()[line_number - 1].strip()[:180] if line_number else ""
-            items.append(
-                {
-                    "kind": "todo",
-                    "path": relative,
-                    "line": line_number,
-                    "detail": line_text,
-                    "priority": "low",
-                }
-            )
-            if len(items) >= _MAX_ITEMS:
-                break
+        for line_number, raw_line in enumerate(text.splitlines(), start=1):
+            stripped = raw_line.strip()
+            comment_part = stripped.split("#", 1)[1] if "#" in stripped else ""
+            if comment_part and _TODO_RE.search(comment_part):
+                items.append(
+                    {
+                        "kind": "todo",
+                        "path": relative,
+                        "line": line_number,
+                        "detail": stripped[:180],
+                        "priority": "low",
+                    }
+                )
+                if len(items) >= _MAX_ITEMS:
+                    break
 
         if relative.startswith("tools/") and path.name != "__init__.py":
             try:

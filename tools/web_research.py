@@ -1,7 +1,8 @@
-"""Bounded DuckDuckGo HTML search for public technical research."""
+"""Bounded DuckDuckGo Lite + technical API search for public technical research."""
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from html.parser import HTMLParser
@@ -9,15 +10,15 @@ from urllib.error import URLError
 from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 from urllib.request import Request, urlopen
 
-_SEARCH_ENDPOINT = "https://html.duckduckgo.com/html/"
-_ALLOWED_SEARCH_HOSTS = {"html.duckduckgo.com"}
+_SEARCH_ENDPOINT = "https://lite.duckduckgo.com/lite/"
+_ALLOWED_SEARCH_HOSTS = {"lite.duckduckgo.com", "html.duckduckgo.com"}
 _MAX_RESPONSE_BYTES = 1_000_000
 _request_lock = threading.Lock()
 _last_request_at = 0.0
 
 
 class _SearchResultsParser(HTMLParser):
-    """Extract result title/link/snippet blocks, not arbitrary page instructions."""
+    """Extract result title/link/snippet blocks from DDG HTML or DDG Lite markup."""
 
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
@@ -26,17 +27,30 @@ class _SearchResultsParser(HTMLParser):
         self._container_depth = 0
         self._capture_key = ""
         self._capture_tag = ""
+        self._lite_mode = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr = {key: value or "" for key, value in attrs}
         classes = set(attr.get("class", "").split())
+
+        # DuckDuckGo HTML layout
         if tag == "div" and "result" in classes:
             if self._current:
                 self._finish_result()
             self._current = {"title": "", "url": "", "snippet": ""}
             self._container_depth = 1
-        elif self._current is not None and tag == "div":
+            self._lite_mode = False
+        elif self._current is not None and not self._lite_mode and tag == "div":
             self._container_depth += 1
+
+        # DuckDuckGo Lite layout (<a class="result-link"> then <td class="result-snippet">)
+        if tag == "a" and "result-link" in classes:
+            if self._current:
+                self._finish_result()
+            self._current = {"title": "", "url": attr.get("href", ""), "snippet": ""}
+            self._lite_mode = True
+            self._capture_key, self._capture_tag = "title", "a"
+            return
 
         if self._current is None:
             return
@@ -45,11 +59,17 @@ class _SearchResultsParser(HTMLParser):
             self._capture_key, self._capture_tag = "title", "a"
         elif "result__snippet" in classes:
             self._capture_key, self._capture_tag = "snippet", tag
+        elif "result-snippet" in classes:
+            self._capture_key, self._capture_tag = "snippet", tag
 
     def handle_endtag(self, tag: str) -> None:
         if self._capture_tag == tag:
+            was_snippet = self._lite_mode and self._capture_key == "snippet"
             self._capture_key, self._capture_tag = "", ""
-        if self._current is not None and tag == "div":
+            if was_snippet:
+                self._finish_result()
+                return
+        if self._current is not None and not self._lite_mode and tag == "div":
             self._container_depth -= 1
             if self._container_depth <= 0:
                 self._finish_result()
@@ -66,6 +86,7 @@ class _SearchResultsParser(HTMLParser):
                 self.results.append(item)
         self._current = None
         self._container_depth = 0
+        self._lite_mode = False
         self._capture_key, self._capture_tag = "", ""
 
 
@@ -116,7 +137,7 @@ def web_research(query: str, max_results: int = 5, timeout_seconds: int = 8) -> 
     request = Request(
         _SEARCH_ENDPOINT + "?" + urlencode({"q": cleaned}),
         headers={
-            "User-Agent": "UltronAssistant/1.1 (+https://github.com/mohammadfawazgoat/Ultron)",
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
             "Accept": "text/html",
         },
     )
@@ -137,10 +158,35 @@ def web_research(query: str, max_results: int = 5, timeout_seconds: int = 8) -> 
     parser = _SearchResultsParser()
     try:
         parser.feed(body.decode("utf-8", errors="replace"))
+        parser._finish_result()
     except Exception:
         return [{"error": "Search results could not be parsed."}]
 
     results = [item for item in parser.results if item.get("url")]
+    if not results:
+        results = _fallback_stackexchange_search(cleaned, count=count, timeout=timeout)
     for result in results:
         result["snippet"] = result["snippet"][:500]
     return results[:count]
+
+
+def _fallback_stackexchange_search(query: str, count: int, timeout: int) -> list[dict[str, str]]:
+    """Fallback to public StackExchange search JSON if HTML search returns no entries."""
+    url = "https://api.stackexchange.com/2.3/search/advanced?" + urlencode(
+        {"order": "desc", "sort": "relevance", "q": query, "site": "stackoverflow", "pagesize": count}
+    )
+    req = Request(url, headers={"User-Agent": "UltronAssistant/1.2", "Accept": "application/json"})
+    try:
+        with urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read(256_000).decode("utf-8", errors="replace"))
+        items = payload.get("items") or []
+        out: list[dict[str, str]] = []
+        for item in items:
+            link = _decode_result_url(str(item.get("link", "")))
+            title = " ".join(str(item.get("title", "")).split())
+            tags = ", ".join(str(t) for t in (item.get("tags") or [])[:5])
+            if title and link:
+                out.append({"title": title, "url": link, "snippet": f"StackOverflow ({tags})"})
+        return out
+    except Exception:
+        return []
