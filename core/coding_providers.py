@@ -44,8 +44,12 @@ class GeminiCodeProvider:
         if not api_key:
             raise CodeProviderError("Gemini coding requires GEMINI_API_KEY.")
         from google import genai
+        from google.genai import types
 
-        self.client = genai.Client(api_key=api_key)
+        self.client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=25000),
+        )
         self.model = str(load_settings().get("coding_gemini_model", "gemini-3.5-flash-lite"))
 
     def generate(self, prompt: str, temperature: float = 0.1, max_tokens: int = 4096) -> str:
@@ -56,10 +60,11 @@ class GeminiCodeProvider:
             max_output_tokens=max(256, min(8192, int(max_tokens))),
             thinking_config=types.ThinkingConfig(thinking_level="LOW"),
         )
-        candidates = [self.model]
+        base_models = [self.model]
         for alt in ("gemini-3.5-flash", "gemini-3.5-flash-lite"):
-            if alt not in candidates:
-                candidates.append(alt)
+            if alt not in base_models:
+                base_models.append(alt)
+        candidates = base_models + base_models
 
         last_exc: Exception | None = None
         response = None
@@ -75,10 +80,18 @@ class GeminiCodeProvider:
             except Exception as exc:
                 last_exc = exc
                 err_txt = str(exc).upper()
-                if ("429" in err_txt or "503" in err_txt or "RESOURCE_EXHAUSTED" in err_txt) and idx < len(candidates) - 1:
-                    time.sleep(1.5)
+                transient = (
+                    "429" in err_txt
+                    or "503" in err_txt
+                    or "UNAVAILABLE" in err_txt
+                    or "RESOURCE_EXHAUSTED" in err_txt
+                    or "TIMEOUT" in err_txt
+                    or "TIMED OUT" in err_txt
+                )
+                if transient and idx < len(candidates) - 1:
+                    time.sleep(1.2 if idx < len(base_models) else 2.2)
                     continue
-                if "404" in err_txt or "NOT_FOUND" in err_txt:
+                if ("404" in err_txt or "NOT_FOUND" in err_txt) and idx < len(candidates) - 1:
                     continue
                 break
         if response is None:

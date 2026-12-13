@@ -133,10 +133,12 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
     from core.progress import register_progress_listener, set_progress
     from ui.app import launch_hud
     from ui.bridge import AudioBridge
+    from tools.system_ops import _register_audio_device_reload_callback
     from voice.listener import VoiceListener, has_microphone
     from voice.speaker import VoiceSpeaker
 
     _app = QApplication.instance() or QApplication([])
+    settings = load_settings()
     memory = MemoryStore()
     brain = UltronBrain(memory=memory)
     bridge = AudioBridge()
@@ -149,6 +151,7 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
         voice=bridge.ttsVoice,
         on_level=bridge.set_level,
         on_state=bridge.set_state,
+        output_device=str(settings.get("output_device", "")),
     )
 
     command_queue: queue.Queue[str | None] = queue.Queue(maxsize=8)
@@ -439,7 +442,11 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
         ),
         wake_word=bridge.wakeWord,
         always_listen=bridge.alwaysListen,
-        whisper_model=str(load_settings().get("whisper_model", "tiny.en")),
+        whisper_model=str(settings.get("whisper_model", "tiny.en")),
+        input_device=str(settings.get("input_device", "")),
+    )
+    _register_audio_device_reload_callback(
+        lambda mic, spk: (listener.set_input_device(mic), speaker.set_output_device(spk))
     )
     mic_ok = has_microphone()
     bridge.set_mic_available(mic_ok)

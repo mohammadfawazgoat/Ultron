@@ -263,6 +263,42 @@ class SelfThinkingRoutingTests(unittest.TestCase):
             self.assertIn("return 2", (Path(rec["workspace"]) / "tools" / "demo_mod.py").read_text(encoding="utf-8"))
             self.assertIn("# v2", (Path(rec["workspace"]) / "tests" / "test_demo_mod.py").read_text(encoding="utf-8"))
 
+    def test_set_windows_setting_resolution_routes_and_applies_via_safety_gate(self) -> None:
+        from unittest.mock import patch
+        from tools import system_ops
+
+        with (
+            patch("tools.system_ops.set_display_resolution", return_value="Display resolution changed to 1280x720 at 60 Hz.") as mock_res,
+        ):
+            res = system_ops.set_windows_setting("resolution", "720p")
+        mock_res.assert_called_once_with(1280, 720)
+        self.assertIn("1280x720", res)
+
+    def test_select_audio_device_persists_and_triggers_reload(self) -> None:
+        from unittest.mock import patch
+        from tools import system_ops
+
+        fake_devices = [
+            {"name": "Microphone (TestMic)", "max_input_channels": 2, "max_output_channels": 0},
+            {"name": "Speakers (TestSpk)", "max_input_channels": 0, "max_output_channels": 2},
+        ]
+        saved: dict = {}
+        reloaded: list[tuple[str, str]] = []
+        system_ops._register_audio_device_reload_callback(lambda m, s: reloaded.append((m, s)))
+        try:
+            with (
+                patch("sounddevice.query_devices", return_value=fake_devices),
+                patch("tools.system_ops.load_settings", return_value={"input_device": "", "output_device": ""}),
+                patch("tools.system_ops.save_settings", side_effect=lambda d: saved.update(d)),
+            ):
+                msg = system_ops.select_audio_device("microphone", "TestMic")
+                self.assertIn("Microphone (TestMic)", msg)
+                self.assertEqual(saved["input_device"], "Microphone (TestMic)")
+                self.assertEqual(reloaded[-1], ("Microphone (TestMic)", ""))
+        finally:
+            system_ops._register_audio_device_reload_callback(None)
+
+
 
 
 

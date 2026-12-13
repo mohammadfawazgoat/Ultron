@@ -61,6 +61,7 @@ _TASK_REPEATABLE_ACTIONS = frozenset(
         "overwrite_file",
         "write_text_file_overwrite",
         "move_or_rename_file_overwrite",
+        "modify_system_setting",
         "selfdev_run_tests",
     }
 )

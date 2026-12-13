@@ -107,6 +107,7 @@ class VoiceListener:
         always_listen: bool = True,
         whisper_model: str = "tiny.en",
         vad_threshold: float = 0.009,
+        input_device: str = "",
     ) -> None:
         self.on_command = on_command
         self.on_level = on_level
@@ -120,13 +121,16 @@ class VoiceListener:
         self.always_listen = always_listen
         self.whisper_model_name = whisper_model
         self.vad_threshold = vad_threshold
+        self.input_device = input_device.strip()
+        self._device_index = self._resolve_input_device(self.input_device)
         try:
-            input_info = sd.query_devices(kind="input")
+            input_info = sd.query_devices(self._device_index if self._device_index is not None else None, kind="input")
             self._input_channels = min(2, max(1, int(input_info.get("max_input_channels", 1))))
         except Exception:
             self._input_channels = 1
 
         self._stop_event = threading.Event()
+        self._restart_stream_event = threading.Event()
         self._paused_event = threading.Event()
         self._manual_listen_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -138,6 +142,24 @@ class VoiceListener:
         self._oww_model = None
         self._whisper = None
         self._use_oww = False
+
+    def _resolve_input_device(self, device_name: str) -> int | None:
+        cleaned = device_name.strip().lower()
+        if not cleaned or cleaned in {"default", "system default"}:
+            return None
+        try:
+            for idx, dev in enumerate(sd.query_devices()):
+                if int(dev.get("max_input_channels", 0)) > 0 and cleaned in str(dev.get("name", "")).lower():
+                    return idx
+        except Exception:
+            pass
+        return None
+
+    def set_input_device(self, device_name: str) -> None:
+        """Select a new microphone by name and trigger live stream reopen."""
+        self.input_device = device_name.strip()
+        self._device_index = self._resolve_input_device(self.input_device)
+        self._restart_stream_event.set()
 
     def set_wake_word(self, wake_word: str) -> None:
         """Update the active wake keyword."""
@@ -408,41 +430,46 @@ class VoiceListener:
         max_passive_silence = 4   # ~0.32s pause ends passive phrase
         min_speech_frames = 3     # ~0.24s minimum speech
 
-        try:
-            input_info = sd.query_devices(kind="input")
-            logger.info(
-                "Using microphone '%s' (%d channel(s)); recognition runs at %d Hz.",
-                input_info.get("name", "default"),
-                self._input_channels,
-                SAMPLE_RATE,
-            )
-            with sd.InputStream(
-                samplerate=SAMPLE_RATE,
-                channels=self._input_channels,
-                dtype="int16",
-                blocksize=FRAME_SAMPLES,
-                callback=self._audio_callback,
-            ):
-                if self.on_ready is not None:
-                    self.on_ready()
-                self._emit_state("idle")
-                while not self._stop_event.is_set():
-                    if self._manual_listen_event.is_set():
-                        self._manual_listen_event.clear()
-                        capturing_command = True
-                        captured_during_speech = bool(self.is_speaking and self.is_speaking())
-                        speech_frames.clear()
-                        silence_count = 0
-                        capture_idle_frames = 0
-                        self._emit_state("listening")
-                        _play_wake_chime()
-                        if self.on_wake is not None:
-                            self.on_wake()
+        while not self._stop_event.is_set():
+            self._restart_stream_event.clear()
+            try:
+                self._device_index = self._resolve_input_device(self.input_device)
+                input_info = sd.query_devices(self._device_index if self._device_index is not None else None, kind="input")
+                self._input_channels = min(2, max(1, int(input_info.get("max_input_channels", 1))))
+                logger.info(
+                    "Using microphone '%s' (%d channel(s)); recognition runs at %d Hz.",
+                    input_info.get("name", "default"),
+                    self._input_channels,
+                    SAMPLE_RATE,
+                )
+                with sd.InputStream(
+                    device=self._device_index,
+                    samplerate=SAMPLE_RATE,
+                    channels=self._input_channels,
+                    dtype="int16",
+                    blocksize=FRAME_SAMPLES,
+                    callback=self._audio_callback,
+                ):
+                    if self.on_ready is not None:
+                        self.on_ready()
+                    self._emit_state("idle")
+                    while not self._stop_event.is_set() and not self._restart_stream_event.is_set():
+                        if self._manual_listen_event.is_set():
+                            self._manual_listen_event.clear()
+                            capturing_command = True
+                            captured_during_speech = bool(self.is_speaking and self.is_speaking())
+                            speech_frames.clear()
+                            silence_count = 0
+                            capture_idle_frames = 0
+                            self._emit_state("listening")
+                            _play_wake_chime()
+                            if self.on_wake is not None:
+                                self.on_wake()
 
-                    try:
-                        frame = self._audio_queue.get(timeout=0.15)
-                    except queue.Empty:
-                        continue
+                        try:
+                            frame = self._audio_queue.get(timeout=0.15)
+                        except queue.Empty:
+                            continue
 
                     if self._paused_event.is_set():
                         continue
@@ -608,7 +635,11 @@ class VoiceListener:
                                             self.on_wake()
                             elif self.always_listen:
                                 self._emit_state("idle")
-        except Exception as exc:
-            logger.exception("VoiceListener audio stream failed: %s", exc)
-            self._emit_level(0.0)
-            self._emit_state("idle")
+                if self._restart_stream_event.is_set() and not self._stop_event.is_set():
+                    continue
+                break
+            except Exception as exc:
+                logger.exception("VoiceListener audio stream failed: %s", exc)
+                self._emit_level(0.0)
+                self._emit_state("idle")
+                break

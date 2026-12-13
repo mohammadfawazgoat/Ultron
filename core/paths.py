@@ -235,6 +235,8 @@ def load_settings() -> dict[str, Any]:
         "always_listen": True,
         "tts_enabled": True,
         "tts_voice": "bm_george",
+        "input_device": "",
+        "output_device": "",
         "whisper_model": "tiny.en",
         "gemini_model": "gemini-3.5-flash-lite",
         "coding_provider": "auto",

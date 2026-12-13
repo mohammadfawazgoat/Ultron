@@ -365,6 +365,28 @@ def _apply_model_plan(store: SelfDevelopmentStore, change_id: str, plan: dict[st
                 )
             )
         except (SelfDevError, OSError) as exc:
+            # Fallback when search whitespace differs slightly across trailing spaces / blank lines
+            try:
+                target = store.editable_path(change_id, relative)
+                search_str = str(patch.get("search", ""))
+                replace_str = str(patch.get("replace", ""))
+                if target.is_file() and search_str.strip():
+                    current = target.read_text(encoding="utf-8")
+                    search_norm = "\n".join(line.rstrip() for line in search_str.splitlines()).strip()
+                    lines = current.splitlines()
+                    norm_lines = [line.rstrip() for line in lines]
+                    n_search = search_norm.splitlines()
+                    matches = [
+                        idx for idx in range(len(norm_lines) - len(n_search) + 1)
+                        if norm_lines[idx : idx + len(n_search)] == n_search
+                    ]
+                    if len(matches) == 1:
+                        start_idx = matches[0]
+                        exact_old = "\n".join(lines[start_idx : start_idx + len(n_search)])
+                        results.append(store.apply_patch(change_id, relative, exact_old, replace_str))
+                        continue
+            except (SelfDevError, OSError):
+                pass
             results.append(f"Rejected patch for {relative}: {exc}")
     new_tool = plan.get("new_tool")
     if isinstance(new_tool, dict) and new_tool.get("path") and new_tool.get("content"):

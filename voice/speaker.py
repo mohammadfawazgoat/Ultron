@@ -89,10 +89,12 @@ class VoiceSpeaker:
         voice: str = "bm_george",
         on_level: Callable[[float], None] | None = None,
         on_state: Callable[[str], None] | None = None,
+        output_device: str = "",
     ) -> None:
         self.voice = voice
         self.on_level = on_level
         self.on_state = on_state
+        self.output_device = output_device.strip()
         self._lock = threading.Lock()
         self._load_lock = threading.Lock()
         self._speech_text_lock = threading.Lock()
@@ -113,6 +115,22 @@ class VoiceSpeaker:
     def set_voice(self, voice: str) -> None:
         """Update preferred TTS voice identifier."""
         self.voice = voice.strip() or "af_heart"
+
+    def set_output_device(self, device_name: str) -> None:
+        """Update target audio output (speaker) device by name."""
+        self.output_device = device_name.strip()
+
+    def _resolve_output_device(self) -> int | None:
+        cleaned = self.output_device.strip().lower()
+        if not cleaned or cleaned in {"default", "system default"}:
+            return None
+        try:
+            for idx, dev in enumerate(sd.query_devices()):
+                if int(dev.get("max_output_channels", 0)) > 0 and cleaned in str(dev.get("name", "")).lower():
+                    return idx
+        except Exception:
+            pass
+        return None
 
     def stop(self) -> None:
         """Interrupt active speech playback immediately."""
@@ -386,7 +404,8 @@ class VoiceSpeaker:
             return
         chunk_size = max(256, int(sample_rate * STREAM_CHUNK_MS / 1000))
         try:
-            with sd.OutputStream(samplerate=sample_rate, channels=1, dtype="float32") as stream:
+            dev_idx = self._resolve_output_device()
+            with sd.OutputStream(device=dev_idx, samplerate=sample_rate, channels=1, dtype="float32") as stream:
                 for start in range(0, samples.size, chunk_size):
                     if self._stop_flag.is_set():
                         break
