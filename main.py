@@ -19,6 +19,7 @@ from core.memory import MemoryStore
 from core.paths import ensure_user_data_dirs, get_logs_dir, get_user_data_dir, load_settings, load_user_env
 from core.phrases import is_stop_speech, normalize_text
 from core.safety import get_safety_gate
+from core.updater import record_startup_boot_result, start_background_update_check
 
 logger = logging.getLogger("ultron.main")
 
@@ -140,7 +141,7 @@ def run_ui_demo_mode(auto_close_ms: int | None = None) -> int:
     return launch_hud(bridge, demo_mode=True, auto_close_ms=auto_close_ms)
 
 
-def run_desktop_mode(auto_close_ms: int | None = None) -> int:
+def run_desktop_mode(auto_close_ms: int | None = None, updated_from: str = "") -> int:
     """Launch the full Ultron desktop app (tray + QML orb + voice listener + TTS)."""
     prefer_editable_source_checkout()
     from PySide6.QtWidgets import QApplication
@@ -485,6 +486,12 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
             "No microphone detected — text command bar active. Type below to talk to Ultron."
         )
 
+    boot_notice = record_startup_boot_result(updated_from=updated_from)
+    if boot_notice:
+        logger.info("%s", boot_notice)
+        bridge.add_log(boot_notice)
+        bridge.set_status_async(boot_notice)
+
     def _on_ready() -> None:
         if mic_ok:
             listener.start()
@@ -492,6 +499,19 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
         warm_timer = threading.Timer(2.0, speaker.warm_up)
         warm_timer.daemon = True
         warm_timer.start()
+        if auto_close_ms is None:
+            start_background_update_check(
+                on_status=bridge.set_status_async,
+                on_log=bridge.add_log,
+                is_busy=lambda: (
+                    not cloud_queue.empty()
+                    or not command_queue.empty()
+                    or gate.has_pending()
+                    or speaker.is_speaking
+                ),
+                quit_callback=bridge.request_quit_async,
+                delay_seconds=3.0,
+            )
 
     def _on_cleanup() -> None:
         worker_stop.set()
@@ -542,6 +562,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Auto-close GUI after N milliseconds (useful for smoke tests)",
     )
+    parser.add_argument(
+        "--updated-from",
+        type=str,
+        default="",
+        help="Internal flag passed by the auto-updater after restarting into a new version",
+    )
     return parser.parse_args(argv)
 
 
@@ -559,7 +585,7 @@ def main(argv: list[str] | None = None) -> int:
         return run_text_mode(once_query=args.once)
     if args.ui_demo:
         return run_ui_demo_mode(auto_close_ms=args.demo_ms)
-    return run_desktop_mode(auto_close_ms=args.demo_ms)
+    return run_desktop_mode(auto_close_ms=args.demo_ms, updated_from=args.updated_from)
 
 
 if __name__ == "__main__":

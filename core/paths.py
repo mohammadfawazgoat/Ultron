@@ -242,6 +242,8 @@ def load_settings() -> dict[str, Any]:
         "coding_provider": "auto",
         "coding_gemini_model": "gemini-3.5-flash-lite",
         "coding_local_model": "qwen2.5-coder:7b",
+        "auto_update": True,
+        "update_check_timeout": 8,
     }
     if not path.exists():
         return defaults

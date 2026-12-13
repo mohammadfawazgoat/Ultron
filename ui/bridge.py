@@ -95,6 +95,7 @@ class AudioBridge(QObject):
     _marshalAlwaysListen = Signal(bool)
     _marshalTtsEnabled = Signal(bool)
     _marshalStatus = Signal(str)
+    _marshalQuit = Signal()
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -178,6 +179,7 @@ class AudioBridge(QObject):
         self._marshalAlwaysListen.connect(self.setAlwaysListen)
         self._marshalTtsEnabled.connect(self.setTtsEnabled)
         self._marshalStatus.connect(self._set_status)
+        self._marshalQuit.connect(self.quitApp)
 
         self._status_clear_timer = QTimer(self)
         self._status_clear_timer.setSingleShot(True)
@@ -908,6 +910,10 @@ class AudioBridge(QObject):
     def set_status_async(self, message: str) -> None:
         """Thread-safe status update from worker threads."""
         self._marshalStatus.emit(message)
+
+    def request_quit_async(self) -> None:
+        """Thread-safe shutdown request invoked before applying a verified update."""
+        self._marshalQuit.emit()
 
     def _set_status(self, message: str) -> None:
         self._status_message = message

@@ -29,6 +29,8 @@ PROTECTED_PATHS = frozenset(
         "core/coding_providers.py",
         "core/dev_changelog.py",
         "core/improvement.py",
+        "core/updater.py",
+        "core/version.py",
         "tools/self_engineer.py",
         "tools/dependency_manager.py",
         "tools/code_runner.py",

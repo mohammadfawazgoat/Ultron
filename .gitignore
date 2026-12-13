@@ -9,7 +9,10 @@ __pycache__/
 .env.*
 *.db
 *.sqlite3
+*.pem
+*.key
 logs/
+updates/
 
 # Build outputs
 build/
@@ -17,6 +20,7 @@ build_new/
 dist/
 dist_new/
 output/
+release_staging/
 *.spec.bak
 
 # IDE and OS files

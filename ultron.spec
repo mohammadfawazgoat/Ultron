@@ -55,6 +55,10 @@ hiddenimports += [
     "core.dev_changelog",
     "core.improvement",
     "core.selfdev",
+    "core.updater",
+    "core.version",
+    "cryptography",
+    "cryptography.hazmat.primitives.asymmetric.ed25519",
 ]
 
 a = Analysis(

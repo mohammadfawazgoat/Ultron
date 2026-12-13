@@ -1,7 +1,7 @@
 ; Inno Setup script for Ultron Desktop AI Voice Assistant
 
 #define MyAppName "Ultron"
-#define MyAppVersion "1.2.0"
+#define MyAppVersion "1.3.0"
 #define MyAppPublisher "Ultron Desktop AI"
 #define MyAppExeName "Ultron.exe"
 
@@ -21,6 +21,8 @@ Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
+CloseApplications=yes
+RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
