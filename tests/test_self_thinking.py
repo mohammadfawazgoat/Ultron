@@ -372,6 +372,16 @@ class SelfThinkingRoutingTests(unittest.TestCase):
             self.assertFalse(ws.exists())
             self.assertEqual(store.get(rec["change_id"])["status"], "discarded")
 
+    def test_compound_commands_bypass_single_local_intent_interception(self) -> None:
+        from core.intents import try_local_intent
+
+        self.assertIsNone(
+            try_local_intent("Check my current CPU usage, display resolution, and list my working microphones")
+        )
+        self.assertIsNone(try_local_intent("Take a screenshot and summarize what error is on screen"))
+        self.assertIsNone(try_local_intent("Open notepad and minimize chrome"))
+
+
 
 
 

@@ -349,6 +349,38 @@ def try_local_intent(text: str) -> str | None:
     ):
         return self_diagnose(text)
 
+    # Multi-clause / compound commands must go to the LLM brain so every requested
+    # tool executes instead of a single local regex intercepting one clause.
+    open_search_match = _OPEN_AND_SEARCH_RE.match(normalized)
+    if open_search_match:
+        site = open_search_match.group(1).lower()
+        q = open_search_match.group(2).strip()
+        _last_opened_target = site
+        res = search_in_active_tab(q, site_hint=site)
+        return f"{res} Feeding your curiosity, pathetic mortal."
+
+    has_clause_join = (
+        "," in text
+        or ";" in text
+        or re.search(r"\b(?:and\s+then|then)\b", normalized) is not None
+        or (
+            re.search(r"\band\b", normalized) is not None
+            and not any(
+                allowed in normalized
+                for allowed in (
+                    "time and language",
+                    "bluetooth and devices",
+                    "backup and",
+                    "date and time",
+                    "play and pause",
+                )
+            )
+            and len(words) >= 5
+        )
+    )
+    if has_clause_join:
+        return None
+
     now = datetime.now()
     if re.fullmatch(
         r"(?:(?:what|whats|tell me|give me|do you know)(?: is| are)?(?: the)?(?: current| exact)? ?time"
