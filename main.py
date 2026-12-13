@@ -115,12 +115,25 @@ def run_text_mode(once_query: str | None = None) -> int:
     return 0
 
 
+def _ensure_qt_alpha_surface() -> None:
+    """Keep Windows DWM per-pixel window transparency intact across theme resets and drawer resizes."""
+    from PySide6.QtGui import QSurfaceFormat
+    from PySide6.QtQuick import QQuickWindow
+
+    fmt = QSurfaceFormat.defaultFormat()
+    if fmt.alphaBufferSize() < 8:
+        fmt.setAlphaBufferSize(8)
+        QSurfaceFormat.setDefaultFormat(fmt)
+    QQuickWindow.setDefaultAlphaBuffer(True)
+
+
 def run_ui_demo_mode(auto_close_ms: int | None = None) -> int:
     """Launch the QML Orb + SettingsDrawer with simulated RMS levels (--ui-demo)."""
     from PySide6.QtWidgets import QApplication
     from ui.app import launch_hud
     from ui.bridge import AudioBridge
 
+    _ensure_qt_alpha_surface()
     _app = QApplication.instance() or QApplication([])
     bridge = AudioBridge()
     return launch_hud(bridge, demo_mode=True, auto_close_ms=auto_close_ms)
@@ -137,6 +150,7 @@ def run_desktop_mode(auto_close_ms: int | None = None) -> int:
     from voice.listener import VoiceListener, has_microphone
     from voice.speaker import VoiceSpeaker
 
+    _ensure_qt_alpha_surface()
     _app = QApplication.instance() or QApplication([])
     settings = load_settings()
     memory = MemoryStore()
