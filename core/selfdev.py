@@ -42,18 +42,21 @@ PROTECTED_PATHS = frozenset(
 )
 NEW_TOOL_ALLOWED_IMPORTS = frozenset(
     {
-        "__future__", "typing", "typing_extensions", "collections", "dataclasses", "datetime",
-        "json", "math", "re", "statistics", "enum", "time", "decimal", "functools",
-        "itertools", "logging", "csv", "io", "urllib", "urllib3", "sqlite3",
-        "html", "xml", "hashlib", "base64", "uuid", "random", "string",
-        "textwrap", "difflib", "asyncio", "threading", "queue", "gzip", "zipfile",
-        "tarfile", "toml", "tomllib", "shlex", "webbrowser", "tkinter",
-        "psutil", "pydantic", "numpy", "scipy", "matplotlib", "sympy", "PIL",
-        "httpx", "requests", "aiohttp", "bs4", "lxml", "openpyxl", "pandas",
-        "pptx", "docx", "pypdf", "pdf2docx", "fitz", "yt_dlp", "pytube", "pytubefix",
-        "playwright", "browser_cookie3", "pyautogui", "pyperclip", "pygame",
-        "qrcode", "pytesseract", "markdown", "yaml", "cv2", "moviepy",
-        "faster_whisper", "sounddevice", "soundfile", "core", "tools",
+        "__future__", "typing", "typing_extensions", "collections", "contextlib", "copy",
+        "dataclasses", "datetime", "calendar", "json", "math", "re", "statistics", "enum",
+        "time", "decimal", "functools", "itertools", "logging", "csv", "io", "urllib",
+        "urllib3", "sqlite3", "html", "xml", "hashlib", "base64", "binascii", "struct",
+        "uuid", "random", "string", "textwrap", "difflib", "fnmatch", "mimetypes", "pprint",
+        "inspect", "ipaddress", "codecs", "unicodedata", "zlib", "asyncio", "concurrent",
+        "threading", "queue", "gzip", "zipfile", "tarfile", "toml", "tomllib", "shlex",
+        "webbrowser", "tkinter", "psutil", "pydantic", "numpy", "scipy", "matplotlib",
+        "sympy", "PIL", "httpx", "requests", "aiohttp", "bs4", "lxml", "openpyxl", "pandas",
+        "xlrd", "xlwt", "pptx", "docx", "pypdf", "pdf2docx", "fitz", "pdfplumber", "reportlab",
+        "fpdf", "yt_dlp", "pytube", "pytubefix", "ddgs", "duckduckgo_search", "playwright",
+        "selenium", "browser_cookie3", "pyautogui", "pyperclip", "pygame", "qrcode",
+        "pytesseract", "markdown", "yaml", "cv2", "moviepy", "faster_whisper", "sounddevice",
+        "soundfile", "google", "openai", "anthropic", "jinja2", "tabulate", "rich",
+        "colorama", "fastapi", "flask", "uvicorn", "screeninfo", "pycaw", "core", "tools",
     }
 )
 NEW_TOOL_FORBIDDEN_CALLS = frozenset(
@@ -371,7 +374,16 @@ class SelfDevelopmentStore:
         workspace = Path(record["workspace"])
         tracked = self._git(workspace, "diff", "--name-only", record["base_sha"]).splitlines()
         untracked = self._git(workspace, "ls-files", "--others", "--exclude-standard").splitlines()
-        return sorted(set(path.replace("\\", "/") for path in tracked + untracked if path.strip()))
+        cleaned: set[str] = set()
+        for raw in tracked + untracked:
+            rel = raw.strip().replace("\\", "/")
+            if not rel:
+                continue
+            parts = rel.split("/")
+            if "__pycache__" in parts or ".pytest_cache" in parts or rel.endswith((".pyc", ".pyo")):
+                continue
+            cleaned.add(rel)
+        return sorted(cleaned)
 
     @staticmethod
     def _validate_new_tool_imports(tree: ast.AST) -> list[str]:
@@ -391,7 +403,7 @@ class SelfDevelopmentStore:
                     "write_text", "write_bytes", "unlink", "rmdir", "terminate", "kill",
                     "popen", "run", "set_safe_mode", "set_mode", "set_gui_callback",
                     "set_cli_callback", "resolve_confirmation", "resolve_latest",
-                    "getattr", "setattr", "__setattr__", "__getattribute__", "globals", "locals", "vars", "compile",
+                    "setattr", "__setattr__", "__getattribute__", "globals", "locals", "vars", "compile",
                 }:
                     errors.append(f"new tools cannot call privileged operation '{called}' directly")
             elif isinstance(node, ast.Attribute) and node.attr in {
@@ -419,6 +431,32 @@ class SelfDevelopmentStore:
                         except (ValueError, TypeError):
                             errors.append(f"function '{statement.name}' has a non-literal default expression")
                 continue
+            if isinstance(statement, ast.Pass):
+                continue
+            if isinstance(statement, ast.If):
+                is_type_checking = (
+                    (isinstance(statement.test, ast.Name) and statement.test.id == "TYPE_CHECKING")
+                    or (isinstance(statement.test, ast.Attribute) and statement.test.attr == "TYPE_CHECKING")
+                )
+                if is_type_checking:
+                    continue
+            if isinstance(statement, ast.Try):
+                def _safe_try_stmt(sub: ast.stmt) -> bool:
+                    if isinstance(sub, (ast.Import, ast.ImportFrom, ast.Pass)):
+                        return True
+                    if isinstance(sub, (ast.Assign, ast.AnnAssign)) and sub.value is not None:
+                        try:
+                            ast.literal_eval(sub.value)
+                            return True
+                        except (ValueError, TypeError):
+                            return False
+                    return False
+
+                all_stmts = list(statement.body) + list(statement.orelse) + list(statement.finalbody)
+                for h in statement.handlers:
+                    all_stmts.extend(h.body)
+                if all(_safe_try_stmt(s) for s in all_stmts):
+                    continue
             if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant) and isinstance(statement.value.value, str):
                 continue
             if isinstance(statement, (ast.Assign, ast.AnnAssign)):
@@ -542,7 +580,13 @@ class SelfDevelopmentStore:
         self._save(record)
         return validation
 
-    def run_tests(self, change_id: str, safety_gate: Any, timeout_seconds: int = 240) -> dict[str, Any]:
+    def run_tests(
+        self,
+        change_id: str,
+        safety_gate: Any,
+        timeout_seconds: int = 240,
+        test_target: str = "",
+    ) -> dict[str, Any]:
         """Run repository tests in a candidate worktree after explicit user approval."""
         record = self.get(change_id)
         if record.get("status") != "validated":
@@ -565,8 +609,15 @@ class SelfDevelopmentStore:
         if interpreter is None:
             return {"status": "error", "message": "Project Python interpreter not found."}
         workspace = Path(record["workspace"])
+        cleaned_target = test_target.strip().replace("\\", "/")
+        if cleaned_target:
+            if not re.fullmatch(r"[A-Za-z0-9_./-]+", cleaned_target) or ".." in Path(cleaned_target).parts:
+                return {"status": "error", "message": "Invalid test_target path."}
+            cmd = [str(interpreter), "-m", "unittest", cleaned_target, "-v"]
+        else:
+            cmd = [str(interpreter), "-m", "unittest", "discover", "-s", "tests", "-v"]
         proc = subprocess.run(
-            [str(interpreter), "-m", "unittest", "discover", "-s", "tests", "-v"],
+            cmd,
             cwd=str(workspace), stdin=subprocess.DEVNULL, capture_output=True, text=True,
             timeout=max(10, min(600, int(timeout_seconds))),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

@@ -335,11 +335,10 @@ def _upsert_candidate_file(
     *,
     is_test: bool,
 ) -> str:
-    """Create a candidate tool/test module or cleanly overwrite one already created in this candidate."""
+    """Create a candidate tool/test module or cleanly overwrite an editable existing file in this candidate."""
     rel = relative.replace("\\", "/").strip().lstrip("/")
-    record = store.get(change_id)
     target = store.editable_path(change_id, rel, allow_new_tool=not is_test, allow_new_test=is_test)
-    if target.is_file() and rel in record.get("files", []):
+    if target.is_file():
         old = target.read_text(encoding="utf-8")
         if old == content:
             return f"No changes needed for {rel}."
@@ -349,7 +348,38 @@ def _upsert_candidate_file(
     return store.add_tool_module(change_id, rel, content)
 
 
+def _apply_exact_or_normalized_patch(
+    store: SelfDevelopmentStore,
+    change_id: str,
+    relative_path: str,
+    search: str,
+    replace: str,
+) -> str:
+    """Apply an exact search/replace patch with a whitespace-normalized line-block fallback."""
+    try:
+        return store.apply_patch(change_id, relative_path, search, replace)
+    except (SelfDevError, OSError):
+        target = store.editable_path(change_id, relative_path)
+        if target.is_file() and search.strip():
+            current = target.read_text(encoding="utf-8")
+            search_norm = "\n".join(line.rstrip() for line in search.splitlines()).strip()
+            lines = current.splitlines()
+            norm_lines = [line.rstrip() for line in lines]
+            n_search = search_norm.splitlines()
+            if n_search:
+                matches = [
+                    idx for idx in range(len(norm_lines) - len(n_search) + 1)
+                    if norm_lines[idx : idx + len(n_search)] == n_search
+                ]
+                if len(matches) == 1:
+                    start_idx = matches[0]
+                    exact_old = "\n".join(lines[start_idx : start_idx + len(n_search)])
+                    return store.apply_patch(change_id, relative_path, exact_old, replace)
+        raise
+
+
 def _apply_model_plan(store: SelfDevelopmentStore, change_id: str, plan: dict[str, Any]) -> list[str]:
+    """Apply a structured patch/new_tool/new_tests dictionary inside a candidate worktree."""
     results: list[str] = []
     for patch in plan.get("patches") or []:
         if not isinstance(patch, dict):
@@ -357,7 +387,8 @@ def _apply_model_plan(store: SelfDevelopmentStore, change_id: str, plan: dict[st
         relative = str(patch.get("file", ""))
         try:
             results.append(
-                store.apply_patch(
+                _apply_exact_or_normalized_patch(
+                    store,
                     change_id,
                     relative,
                     str(patch.get("search", "")),
@@ -365,28 +396,6 @@ def _apply_model_plan(store: SelfDevelopmentStore, change_id: str, plan: dict[st
                 )
             )
         except (SelfDevError, OSError) as exc:
-            # Fallback when search whitespace differs slightly across trailing spaces / blank lines
-            try:
-                target = store.editable_path(change_id, relative)
-                search_str = str(patch.get("search", ""))
-                replace_str = str(patch.get("replace", ""))
-                if target.is_file() and search_str.strip():
-                    current = target.read_text(encoding="utf-8")
-                    search_norm = "\n".join(line.rstrip() for line in search_str.splitlines()).strip()
-                    lines = current.splitlines()
-                    norm_lines = [line.rstrip() for line in lines]
-                    n_search = search_norm.splitlines()
-                    matches = [
-                        idx for idx in range(len(norm_lines) - len(n_search) + 1)
-                        if norm_lines[idx : idx + len(n_search)] == n_search
-                    ]
-                    if len(matches) == 1:
-                        start_idx = matches[0]
-                        exact_old = "\n".join(lines[start_idx : start_idx + len(n_search)])
-                        results.append(store.apply_patch(change_id, relative, exact_old, replace_str))
-                        continue
-            except (SelfDevError, OSError):
-                pass
             results.append(f"Rejected patch for {relative}: {exc}")
     new_tool = plan.get("new_tool")
     if isinstance(new_tool, dict) and new_tool.get("path") and new_tool.get("content"):
@@ -412,6 +421,170 @@ def _apply_model_plan(store: SelfDevelopmentStore, change_id: str, plan: dict[st
     return results
 
 
+def _make_worktree_toolchain(
+    store: SelfDevelopmentStore,
+    change_id: str,
+    gate: Any,
+) -> list[Any]:
+    """Build worktree-scoped read/search/edit/test tools for the iterative coding agent."""
+    record = store.get(change_id)
+    workspace = Path(record["workspace"]).resolve()
+
+    def wt_list_files(folder: str = "") -> list[str]:
+        """List editable and inspectable Python files inside the isolated candidate worktree.
+
+        Args:
+            folder: Optional subdirectory filter ('core', 'tools', 'voice', or 'tests').
+
+        Returns:
+            Repository-relative Python file paths with '[PROTECTED]' tag on non-editable files.
+        """
+        sub = folder.strip().strip("/\\").lower()
+        roots = [sub] if sub in {"core", "tools", "voice", "tests"} else ["core", "tools", "voice", "tests"]
+        found: list[str] = []
+        for root_name in roots:
+            root_dir = workspace / root_name
+            if not root_dir.is_dir():
+                continue
+            for path in sorted(root_dir.glob("*.py")):
+                rel = f"{root_name}/{path.name}"
+                tag = " [PROTECTED]" if rel in PROTECTED_PATHS else ""
+                found.append(f"{rel}{tag}")
+        return found
+
+    def wt_search_code(query: str, limit: int = 25) -> list[str]:
+        """Search source lines in the candidate worktree for symbols, imports, or patterns.
+
+        Args:
+            query: Case-insensitive literal text to search for.
+            limit: Maximum matching lines to return (1-50).
+
+        Returns:
+            Matching 'file:line: snippet' strings.
+        """
+        return SourceIndex(workspace).search(query, limit=max(1, min(50, int(limit))))
+
+    def wt_read_file(relative_path: str, start_line: int = 1, end_line: int = 220) -> str:
+        """Read numbered source lines from a file inside the isolated candidate worktree.
+
+        Args:
+            relative_path: Worktree-relative path such as 'tools/pdf_to_word.py'.
+            start_line: One-based start line number.
+            end_line: One-based inclusive end line number.
+
+        Returns:
+            Numbered file contents or a concise error message.
+        """
+        rel = relative_path.strip().lstrip("/\\").replace("\\", "/")
+        if not rel or ".." in Path(rel).parts:
+            return "Invalid path."
+        target = (workspace / rel).resolve()
+        if workspace not in target.parents or not target.is_file():
+            return f"File not found in candidate worktree: {relative_path}"
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+        first = max(1, int(start_line))
+        last = min(len(lines), max(first, min(first + 300, int(end_line))))
+        body = "\n".join(f"{idx}: {lines[idx - 1]}" for idx in range(first, last + 1))
+        return f"=== {rel} ({first}-{last} of {len(lines)}) ===\n{body}"
+
+    def wt_edit_file(relative_path: str, search: str, replace: str) -> str:
+        """Edit an existing non-protected Python file inside the candidate worktree via search/replace.
+
+        Args:
+            relative_path: Worktree-relative editable file path (e.g. 'core/intents.py').
+            search: Exact existing code block to replace.
+            replace: Replacement code block.
+
+        Returns:
+            Status message confirming the staged patch or explaining the anchor error.
+        """
+        try:
+            set_progress(f"Editing {relative_path}...", active=True)
+            return _apply_exact_or_normalized_patch(store, change_id, relative_path, search, replace)
+        except (SelfDevError, OSError) as exc:
+            return f"Patch failed for {relative_path}: {exc}"
+
+    def wt_write_module(relative_path: str, content: str) -> str:
+        """Create or overwrite a candidate tool module ('tools/*.py') or test ('tests/test_*.py').
+
+        Args:
+            relative_path: Worktree-relative path under tools/ or tests/.
+            content: Full Python source code for the module.
+
+        Returns:
+            Status message confirming the module was written or explaining policy rejection.
+        """
+        rel = relative_path.replace("\\", "/").strip().lstrip("/")
+        is_test = rel.startswith("tests/")
+        if not (rel.startswith("tools/") or is_test):
+            return "wt_write_module only creates/updates modules under tools/ or tests/."
+        try:
+            set_progress(f"Writing {rel}...", active=True)
+            return _upsert_candidate_file(store, change_id, rel, content, is_test=is_test)
+        except (SelfDevError, OSError) as exc:
+            return f"Write rejected for {rel}: {exc}"
+
+    def wt_inspect_diff() -> str:
+        """Return the current staged Git diff inside the candidate worktree."""
+        try:
+            return store.diff_text(change_id, max_chars=7000)
+        except (SelfDevError, OSError) as exc:
+            return f"Could not render diff: {exc}"
+
+    def wt_install_package(package_name: str) -> dict[str, Any]:
+        """Install an approved third-party PyPI package needed by the candidate module.
+
+        Args:
+            package_name: Exact PyPI package name (e.g. 'openpyxl', 'python-docx', 'yt-dlp').
+
+        Returns:
+            Installation result dictionary.
+        """
+        from tools.dependency_manager import install_approved_dependency
+
+        set_progress(f"Installing {package_name}...", active=True)
+        res = install_approved_dependency(package_name.strip())
+        if res.get("status") in {"installed", "already_installed"}:
+            importlib.invalidate_caches()
+        return res
+
+    def wt_validate_and_test(test_target: str = "") -> dict[str, Any]:
+        """Run static checks, auto-install missing PyPI imports if approved, and execute tests.
+
+        Args:
+            test_target: Optional single test module (e.g. 'tests/test_x.py') or empty string for full suite.
+
+        Returns:
+            Dictionary with 'validation' and 'tests' outcomes including exact error tracebacks.
+        """
+        set_progress("Validating candidate code...", active=True)
+        try:
+            val = store.validate(change_id)
+        except SelfDevError as exc:
+            return {"validation": {"errors": [str(exc)]}, "tests": None}
+        if val.get("errors"):
+            return {"validation": val, "tests": None}
+
+        missing = _scan_missing_packages(workspace, val.get("changed_files", []))
+        if missing:
+            _ensure_packages(missing)
+
+        set_progress("Running candidate tests...", active=True)
+        t_res = store.run_tests(change_id, gate, test_target=test_target)
+        return {"validation": val, "tests": t_res}
+
+    return [
+        wt_list_files,
+        wt_search_code,
+        wt_read_file,
+        wt_edit_file,
+        wt_write_module,
+        wt_inspect_diff,
+        wt_install_package,
+        wt_validate_and_test,
+    ]
+
+
 def self_modify_feature(request: str, auto_rebuild: bool = False) -> str:
     """Generate and validate a backend feature in an isolated Git branch; never deploy automatically.
 
@@ -430,7 +603,7 @@ def self_modify_feature(request: str, auto_rebuild: bool = False) -> str:
 
 
 def _self_modify_feature_impl(request: str, auto_rebuild: bool = False) -> str:
-    set_progress("Analyzing codebase & planning...", active=True)
+    set_progress("Analyzing codebase & setting up worktree...", active=True)
     try:
         provider = get_coding_provider()
     except CodeProviderError as exc:
@@ -442,204 +615,124 @@ def _self_modify_feature_impl(request: str, auto_rebuild: bool = False) -> str:
         record = store.create(request)
     except (SelfDevError, OSError, subprocess.SubprocessError) as exc:
         return f"Could not create an isolated self-development branch: {exc}"
-    index = SourceIndex(Path(record["workspace"])).build()
+
+    change_id = record["change_id"]
+    gate = get_safety_gate()
+    workspace = Path(record["workspace"])
+    index = SourceIndex(workspace).build()
     editable_records = [
         source for source in index.records
-        if source.path.split("/", 1)[0] in {"core", "tools", "voice"}
+        if source.path.split("/", 1)[0] in {"core", "tools", "voice", "tests"}
         and source.path not in PROTECTED_PATHS
     ]
     inventory = "\n".join(
-        f"- {item.path}: {item.summary}; symbols: {', '.join(item.symbols[:12])}"
+        f"- {item.path}: {item.summary}; symbols: {', '.join(item.symbols[:10])}"
         for item in editable_records
     )
 
-    triage_data: dict[str, Any] = {}
-    picked: list[str] = []
-    triage_err = ""
-    for plan_try in range(1, 4):
-        try:
-            triage_prompt = (
-                "Select at most 4 relevant editable backend Python files for this requested change. "
-                "Never select UI/QML/themes/shaders, requirements, build scripts, safety or source-path controls. "
-                "Return strict JSON only: {\"files\":[\"tools/example.py\"],\"plan\":\"brief ordered plan\"}.\n"
-                + (f"PREVIOUS_ERROR: {triage_err}\n" if triage_err else "")
-                + f"REQUEST: {request}\nBACKEND INDEX:\n{inventory}"
-            )
-            triage_text = provider.generate(triage_prompt, temperature=0.1, max_tokens=400)
-            triage_data = json.loads(_strip_json_fences(triage_text))
-            store.set_plan(record["change_id"], str(triage_data.get("plan", "")))
-            picked = _selected_backend_files(store, record["change_id"], triage_data.get("files", []))
-            break
-        except Exception as exc:
-            triage_err = str(exc)
-            if plan_try == 3:
-                triage_data = {"plan": f"Implement backend capability for: {request}"}
-                picked = []
+    wt_tools = _make_worktree_toolchain(store, change_id, gate)
+    coding_system = (
+        "You are Ultron's iterative backend software engineer operating strictly inside an isolated Git worktree.\n"
+        "You have real tools to list, search, read, edit, and create files, inspect diffs, install missing PyPI packages, "
+        "and run static validation + unit tests.\n"
+        "MANDATORY WORKFLOW:\n"
+        "1. First inspect relevant files with `wt_list_files` / `wt_search_code` / `wt_read_file` (especially a clean tool example like `tools/pdf_to_word.py` or `tools/math_utils.py`).\n"
+        "2. Plan minimally and cleanly. Edit existing editable files via `wt_edit_file`, or create a new tool via `wt_write_module('tools/<name>.py', ...)` plus a focused unittest file `wt_write_module('tests/test_<name>.py', ...)` that exercises real behavior (never empty `pass` tests).\n"
+        "3. Rules for all tools/*.py modules: complete parameter types, return type annotations, and clear docstrings on every public function.\n"
+        "   For NEW tools/*.py modules: NEVER import os/sys/pathlib/subprocess/shutil/tempfile; never place runtime statements/calls at module top level (top-level `try: import ...` or literal constants only).\n"
+        "   NEVER attempt to modify UI/QML/themes or [PROTECTED] files.\n"
+        "4. Always call `wt_validate_and_test` after your edits. If static checks or tests fail, read the exact error/traceback, inspect the code with `wt_read_file`, fix it with `wt_edit_file` or `wt_write_module`, and re-run `wt_validate_and_test` until everything passes!"
+    )
 
-    if not picked:
-        # Creating a brand-new tool/test module needs no pre-existing target file to patch;
-        # provide a lightweight existing tool snippet as style/typing reference.
-        sample = "tools/capability_catalog.py"
-        try:
-            if store.editable_path(record["change_id"], sample).is_file():
-                picked = [sample]
-        except (SelfDevError, OSError):
-            picked = []
+    session_prompt = (
+        f"OPERATOR REQUEST:\n{request}\n\n"
+        f"EDITABLE REPOSITORY INVENTORY:\n{inventory[:9000]}\n\n"
+        "Implement this completely inside the isolated worktree, verify with `wt_validate_and_test('')` (full suite), "
+        "and fix any validation or test failures before finishing."
+    )
 
-    context = _file_context(store, record["change_id"], picked) if picked else "(Creating new module(s) from scratch.)"
-    code_err = ""
-    applied: list[str] = []
-    plan: dict[str, Any] = {}
-    for gen_try in range(1, 5):
+    store.set_plan(change_id, f"Iterative worktree implementation for: {request[:300]}")
+    try:
+        set_progress("Developing & testing in isolated worktree...", active=True)
+        agent_summary = provider.run_coding_session(
+            coding_system, session_prompt, tools=wt_tools, max_remote_calls=24
+        )
+        if agent_summary:
+            store.set_plan(change_id, agent_summary[:2000])
+    except Exception as exc:
+        logger.warning("Iterative coding session error for %s: %s", change_id, exc)
+
+    changed = store._changed_paths(store.get(change_id))
+    if not changed:
+        store.cleanup_empty_draft(change_id)
+        return f"Candidate {change_id} made no edits in the isolated worktree. Live source is untouched."
+
+    # Enforce independent final static validation + full test-suite verification.
+    validation: dict[str, Any] = {}
+    test_result: dict[str, Any] | None = None
+    for round_idx in range(3):
+        set_progress("Verifying candidate validation...", active=True)
         try:
-            set_progress(f"Writing new capability & tests (attempt {gen_try}/4)...", active=True)
-            code_prompt = (
-                "Implement the operator request as minimal exact search/replace patches or one new typed tool module. "
-                "Do not edit UI, themes, shaders, build files, dependency manifests, SafetyGate, source paths, "
-                "the self-development engine, app/file/system/code-runner control modules, or application entry point. Do not execute code. "
-                "Preserve existing behavior. Every public tool needs a full docstring, parameter types, and return type. "
-                "In new tools/*.py modules: NEVER import os/sys/pathlib/subprocess/shutil/tempfile, NEVER place try/except/if/calls at module top level "
-                "(only imports, literal constants, def/AsyncDef/class, docstrings). Do not use eval/exec/open/os.system/subprocess in new tools. "
-                "Include focused unittest modules under tests/test_*.py that actually call the new functions and assert real outputs (never empty 'pass' tests). "
-                "If third-party PyPI libraries are imported (e.g. 'pypdf', 'python-docx', 'openpyxl', 'yt-dlp', 'pdf2docx'), list exact PyPI names in 'required_packages'. "
-                "Return strict JSON only with schema: "
-                "{\"patches\":[{\"file\":\"tools/x.py\",\"search\":\"exact old text\","
-                "\"replace\":\"new text\",\"summary\":\"reason\"}],"
-                "\"required_packages\":[],\"new_tool\":null,\"new_tests\":[{\"path\":\"tests/test_x.py\",\"content\":\"full unittest module\"}]}. "
-                "A new_tool may be {\"path\":\"tools/x.py\",\"content\":\"full module\"}.\n"
-                + (f"PREVIOUS_GENERATION_FAILURE: {code_err}\n" if code_err else "")
-                + f"REQUEST: {request}\nPLAN: {triage_data.get('plan', '')}\n\nSOURCE CONTEXT:\n{context}"
-            )
-            code_text = provider.generate(code_prompt, temperature=0.1, max_tokens=5000)
-            plan = json.loads(_strip_json_fences(code_text))
-            applied = _apply_model_plan(store, record["change_id"], plan)
-            if applied and not all(str(item).startswith(("Rejected", "Could not")) for item in applied):
+            validation = store.validate(change_id)
+        except SelfDevError as exc:
+            validation = {"errors": [str(exc)], "changed_files": changed}
+
+        if not validation.get("errors"):
+            missing = _scan_missing_packages(workspace, validation.get("changed_files", []))
+            if missing:
+                _ensure_packages(missing)
+            set_progress("Running full verification test suite...", active=True)
+            test_result = store.run_tests(change_id, gate)
+            if test_result.get("status") in {"passed", "no_tests", "denied"}:
                 break
-            code_err = f"Edits rejected/unapplied: {applied}"
-        except Exception as exc:
-            code_err = str(exc)
+            failure_detail = str(test_result.get("output") or test_result.get("message") or "")[-2600:]
+        else:
+            failure_detail = f"Validation errors: {validation['errors']}"
 
-    if not applied or all(str(item).startswith(("Rejected", "Could not")) for item in applied):
-        store.cleanup_empty_draft(record["change_id"])
-        return f"Candidate {record['change_id']} could not apply edits after 4 attempts ({code_err}). Live source is untouched."
+        if round_idx == 2:
+            break
 
-    def _validate_and_test_loop(max_val_repairs: int, max_test_repairs: int) -> tuple[dict[str, Any], dict[str, Any] | None]:
-        val = store.validate(record["change_id"])
-        rep = 0
-        while val.get("errors") and rep < max_val_repairs:
-            rep += 1
-            set_progress(f"Fixing validation errors ({rep}/{max_val_repairs})...", active=True)
-            try:
-                changed_paths = val.get("changed_files", [])
-                repair_context = _file_context(store, record["change_id"], changed_paths)
-                repair_prompt = (
-                    "Fix all listed static validation failures using exact patches. Remember: new tools/*.py modules cannot "
-                    "import os/sys/pathlib/subprocess or have top-level try/if statements. "
-                    "Return strict JSON only using the prior patches/required_packages/new_tool/new_tests schema.\n"
-                    f"REQUEST: {request}\nERRORS: {val['errors']}\n\nCANDIDATE:\n{repair_context}"
-                )
-                repair_text = provider.generate(repair_prompt, temperature=0.0, max_tokens=4000)
-                repair_plan = json.loads(_strip_json_fences(repair_text))
-                _apply_model_plan(store, record["change_id"], repair_plan)
-                val = store.validate(record["change_id"])
-            except Exception as exc:
-                val["errors"] = list(val.get("errors", [])) + [f"Repair attempt {rep} failed: {exc}"]
-
-        if val.get("errors"):
-            return val, None
-
-        pkgs = [str(p).strip() for p in (plan.get("required_packages") or []) if str(p).strip()]
-        for dp in _scan_missing_packages(Path(record["workspace"]), val.get("changed_files", [])):
-            if dp not in pkgs:
-                pkgs.append(dp)
-        _ensure_packages(pkgs)
-
-        set_progress("Running candidate tests...", active=True)
-        t_res = store.run_tests(record["change_id"], get_safety_gate())
-        t_rep = 0
-        while t_res.get("status") == "failed" and t_rep < max_test_repairs:
-            t_rep += 1
-            set_progress(f"Debugging failed tests ({t_rep}/{max_test_repairs})...", active=True)
-            try:
-                changed_paths = val.get("changed_files", [])
-                repair_context = _file_context(store, record["change_id"], changed_paths)
-                repair_prompt = (
-                    "The candidate tests failed. Fix the implementation/test bugs using exact patches or updated required_packages; "
-                    "do not weaken or empty tests to hide a failure. Return strict JSON using the prior schema.\n"
-                    f"REQUEST: {request}\nTEST FAILURE:\n{t_res.get('output', '')[-2200:]}\n\nCANDIDATE:\n{repair_context}"
-                )
-                repair_text = provider.generate(repair_prompt, temperature=0.0, max_tokens=4000)
-                r_plan = json.loads(_strip_json_fences(repair_text))
-                _apply_model_plan(store, record["change_id"], r_plan)
-                extra_pkgs = [str(p).strip() for p in (r_plan.get("required_packages") or []) if str(p).strip()]
-                val = store.validate(record["change_id"])
-                for dp in _scan_missing_packages(Path(record["workspace"]), val.get("changed_files", [])):
-                    if dp not in extra_pkgs:
-                        extra_pkgs.append(dp)
-                _ensure_packages(extra_pkgs)
-                if val.get("errors"):
-                    # Keep trying in outer validation or next iteration
-                    v_fix = store.validate(record["change_id"])
-                    if v_fix.get("errors"):
-                        t_res = {"status": "failed", "output": f"Validation error after patch: {v_fix['errors']}"}
-                        continue
-                t_res = store.run_tests(record["change_id"], get_safety_gate())
-            except Exception as exc:
-                t_res = {"status": "failed", "output": f"Repair parsing/patch error on attempt {t_rep}: {exc}"}
-        return val, t_res
-
-    validation, test_result = _validate_and_test_loop(max_val_repairs=3, max_test_repairs=3)
-
-    # If the initial strategy could not pass validation or tests, pivot once to an alternative library/design
-    if validation.get("errors") or (test_result is not None and test_result.get("status") == "failed"):
-        prior_issue = validation.get("errors") or test_result.get("output", "")[-1200:]
-        set_progress("Trying alternative implementation approach...", active=True)
+        set_progress(f"Repairing candidate failure (round {round_idx + 1}/2)...", active=True)
         try:
-            changed_paths = validation.get("changed_files", []) or list(record.get("files", []))
-            pivot_ctx = _file_context(store, record["change_id"], changed_paths)
-            pivot_prompt = (
-                "The previous implementation failed. Design a cleaner, simpler alternative approach using exact patches "
-                "or full replacements for the candidate files (do not violate new-tool import or top-level rules). Return strict JSON using the prior schema.\n"
-                f"REQUEST: {request}\nPRIOR FAILURES:\n{prior_issue}\n\nCANDIDATE FILES:\n{pivot_ctx}"
+            diff_preview = store.diff_text(change_id, max_chars=5000)
+            repair_prompt = (
+                f"The candidate failed verification. Read the candidate files/errors, fix ALL errors without weakening tests, "
+                f"and re-verify with `wt_validate_and_test('')`.\n"
+                f"REQUEST: {request}\nFAILURE:\n{failure_detail}\n\nCURRENT DIFF:\n{diff_preview}"
             )
-            pivot_text = provider.generate(pivot_prompt, temperature=0.15, max_tokens=4500)
-            pivot_plan = json.loads(_strip_json_fences(pivot_text))
-            _apply_model_plan(store, record["change_id"], pivot_plan)
-            validation, test_result = _validate_and_test_loop(max_val_repairs=2, max_test_repairs=2)
+            provider.run_coding_session(coding_system, repair_prompt, tools=wt_tools, max_remote_calls=18)
         except Exception as exc:
-            logger.warning("Alternative strategy pivot failed: %s", exc)
+            logger.warning("Repair session %d failed for %s: %s", round_idx + 1, change_id, exc)
 
     if validation.get("errors"):
         return (
-            f"Candidate {record['change_id']} failed validation after repair & redesign attempts. "
+            f"Candidate {change_id} failed validation after iterative repair attempts. "
             f"No live files were changed. Errors: {validation['errors']}"
         )
 
     assert test_result is not None
     if test_result.get("status") != "passed":
         return (
-            f"Candidate {record['change_id']} was not promoted. Test status: {test_result.get('status')}. "
+            f"Candidate {change_id} was not promoted. Test status: {test_result.get('status')}. "
             f"Live source is untouched. Details: {test_result.get('output', test_result.get('message', ''))}"
         )
 
     try:
-        commit_sha = store.commit_candidate(record["change_id"])
+        commit_sha = store.commit_candidate(change_id)
     except (SelfDevError, OSError, subprocess.SubprocessError) as exc:
-        return f"Candidate {record['change_id']} validated but could not be checkpointed: {exc}. Live source is untouched."
+        return f"Candidate {change_id} validated but could not be checkpointed: {exc}. Live source is untouched."
 
     append_development_event(
         "candidate",
-        f"Candidate {record['change_id']} validated: {record['request'][:160]}",
+        f"Candidate {change_id} validated: {store.get(change_id)['request'][:160]}",
         {"files": validation.get("changed_files", []), "branch": record["branch"]},
     )
     return (
-        f"Validated self-development candidate {record['change_id']} on branch {record['branch']} "
-        f"(checkpoint {commit_sha[:12]}). Plan: {triage_data.get('plan', 'backend change')}. "
-        f"Files: {', '.join(validation.get('changed_files', []))}. "
-        "Static checks passed and candidate tests passed after explicit execution approval. "
-        "The live source and running application are unchanged. Next: inspect_self_change_diff(change_id), "
-        "then explicitly promote_self_change(change_id) to see the SafetyGate approval dialog. "
-        + ("Automatic rebuild was requested but intentionally withheld; rebuild is a separate approved step." if auto_rebuild else "")
+        f"Validated self-development candidate {change_id} on branch {record['branch']} "
+        f"(checkpoint {commit_sha[:12]}). Files: {', '.join(validation.get('changed_files', []))}. "
+        "Static checks passed and all repository tests passed. "
+        "Next: call promote_self_change(change_id) to present the SafetyGate approval prompt and activate it immediately."
+        + (" Automatic rebuild was intentionally withheld." if auto_rebuild else "")
     )
 
 
@@ -718,6 +811,12 @@ def promote_self_change(change_id: str = "") -> dict[str, Any]:
         target_id = str(awaiting[0]["change_id"])
     result = store.promote(target_id, get_safety_gate())
     if result.get("status") == "promoted":
+        from core.capabilities import activate_promoted_capabilities
+
+        activation = activate_promoted_capabilities()
+        result["activated_capabilities"] = activation.get("activated_capabilities", [])
+        result["capability_count"] = activation.get("capability_count", 0)
+        result["hook_updated"] = activation.get("hook_updated", False)
         append_development_event("promotion", f"Promoted self-change {target_id}.", result)
     elif result.get("status") == "denied":
         append_development_event("promotion-denied", f"Promotion of {target_id} was declined.")

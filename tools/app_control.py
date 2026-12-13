@@ -21,6 +21,8 @@ import pyautogui
 import pygetwindow as gw
 import pyperclip
 
+pyautogui.FAILSAFE = False
+
 from core.safety import RiskLevel, get_safety_gate
 
 APP_ALIASES: dict[str, str] = {
@@ -115,6 +117,10 @@ _uwp_cache: list[tuple[str, str]] | None = None
 _last_launched_site: str | None = None
 _last_launched_browser: str | None = None
 _last_launched_browser_at: float = 0.0
+_last_launched_app_query: str | None = None
+_last_launched_hwnd: int = 0
+_last_launched_title: str = ""
+_last_launched_app_at: float = 0.0
 _BROWSER_NAMES = {"chrome", "google chrome", "edge", "msedge", "microsoft edge", "firefox", "brave", "opera", "vivaldi"}
 
 
@@ -453,6 +459,300 @@ def _find_uwp_app_id(name: str) -> tuple[str, str] | None:
     return None
 
 
+def _snapshot_window_hwnds() -> set[int]:
+    """Return current visible desktop window handles for spawn detection."""
+    hwnds: set[int] = set()
+    try:
+        for w in gw.getAllWindows():
+            hwnd = getattr(w, "_hWnd", None)
+            title = (w.title or "").strip().lower()
+            if hwnd and title and title not in _SKIP_WINDOW_TITLES:
+                hwnds.add(int(hwnd))
+    except Exception:
+        pass
+    return hwnds
+
+
+def _get_hwnd_title(hwnd: int) -> str:
+    """Return the native window title for an HWND."""
+    if sys.platform != "win32" or not hwnd:
+        return ""
+    try:
+        user32 = ctypes.windll.user32
+        length = user32.GetWindowTextLengthW(int(hwnd))
+        if length <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(int(hwnd), buf, length + 1)
+        return buf.value.strip()
+    except Exception:
+        return ""
+
+
+def _verify_foreground_window(expected_hwnd: int = 0, query_terms: list[str] | None = None) -> tuple[bool, int, str]:
+    """Verify which window currently holds Windows foreground/top-window keyboard focus."""
+    if sys.platform != "win32":
+        return True, 0, ""
+    try:
+        user32 = ctypes.windll.user32
+        fg_hwnd = int(user32.GetForegroundWindow() or 0)
+        if not fg_hwnd:
+            # Windows background/idle desktop may return fg=0; fall back to top visible non-Ultron Z-order window.
+            top = _get_top_screen_window()
+            top_hwnd = int(getattr(top, "_hWnd", 0) or 0) if top is not None else 0
+            top_title = _get_hwnd_title(top_hwnd) or (getattr(top, "title", "") or "").strip() if top_hwnd else ""
+            if top_hwnd and user32.IsWindowVisible(top_hwnd):
+                if expected_hwnd and (
+                    top_hwnd == int(expected_hwnd)
+                    or int(user32.GetAncestor(top_hwnd, 3) or 0) == int(user32.GetAncestor(int(expected_hwnd), 3) or 0)
+                ):
+                    return True, top_hwnd, top_title
+                if query_terms and any(term in top_title.lower() for term in query_terms if term):
+                    return True, top_hwnd, top_title
+            return False, 0, ""
+        fg_title = _get_hwnd_title(fg_hwnd)
+        if fg_title.lower() == "ultron":
+            return False, fg_hwnd, fg_title
+        if expected_hwnd and fg_hwnd == int(expected_hwnd):
+            return True, fg_hwnd, fg_title
+        if expected_hwnd:
+            GA_ROOTOWNER = 3
+            root_fg = int(user32.GetAncestor(fg_hwnd, GA_ROOTOWNER) or 0)
+            root_exp = int(user32.GetAncestor(int(expected_hwnd), GA_ROOTOWNER) or 0)
+            if root_fg and root_fg == root_exp:
+                return True, fg_hwnd, fg_title
+        if query_terms:
+            low_title = fg_title.lower()
+            if any(term in low_title for term in query_terms if term):
+                return True, fg_hwnd, fg_title
+        return False, fg_hwnd, fg_title
+    except Exception:
+        return False, 0, ""
+
+
+def _focus_and_verify_window(win: Any, query_terms: list[str] | None = None, attempts: int = 4) -> tuple[bool, str]:
+    """Bring a window to foreground and verify active focus on Windows."""
+    hwnd = int(getattr(win, "_hWnd", 0) or 0)
+    for idx in range(max(1, attempts)):
+        try:
+            if sys.platform == "win32" and hwnd:
+                _force_foreground_win32(hwnd)
+            else:
+                if getattr(win, "isMinimized", False):
+                    win.restore()
+                win.activate()
+                return True, (win.title or "").strip()
+        except Exception:
+            pass
+        time.sleep(0.08)
+        ok, _, fg_title = _verify_foreground_window(hwnd, query_terms=query_terms)
+        if ok:
+            return True, fg_title or (win.title or "").strip()
+        # Nudge Windows focus lock cleanly on retry
+        if idx == 1 and sys.platform == "win32":
+            try:
+                pyautogui.press("alt")
+            except Exception:
+                pass
+    return False, (getattr(win, "title", "") or "").strip()
+
+
+def _find_candidate_windows(terms: list[str]) -> list[Any]:
+    """Return usable desktop windows whose title matches any query term."""
+    wins: list[Any] = []
+    try:
+        all_wins = gw.getAllWindows()
+    except Exception:
+        return wins
+    for w in all_wins:
+        title = (w.title or "").strip()
+        low = title.lower()
+        if not title or low in _SKIP_WINDOW_TITLES:
+            continue
+        if getattr(w, "width", 0) < 120 or getattr(w, "height", 0) < 80:
+            continue
+        if any(t in low for t in terms if t):
+            wins.append(w)
+    return wins
+
+
+def _query_terms_for_target(target: str) -> list[str]:
+    """Build normalized title-matching tokens for a desktop app/window query."""
+    cleaned = re.sub(r"[^\w\s]", " ", target.lower()).strip()
+    cleaned = cleaned.replace(".exe", "").strip()
+    terms = [cleaned] if cleaned else []
+    for part in cleaned.split():
+        if len(part) >= 3 and part not in terms:
+            terms.append(part)
+    if "notepad" in cleaned:
+        terms.append("notepad")
+    return terms
+
+
+def _record_launched_app(query: str, hwnd: int, title: str) -> None:
+    global _last_launched_app_query, _last_launched_hwnd, _last_launched_title, _last_launched_app_at
+    _last_launched_app_query = query.strip().lower()
+    _last_launched_hwnd = int(hwnd or 0)
+    _last_launched_title = title.strip()
+    _last_launched_app_at = time.monotonic()
+
+
+def _wait_and_focus_launched_window(
+    target_label: str,
+    before_hwnds: set[int],
+    timeout: float = 3.2,
+) -> tuple[Any | None, bool, str]:
+    """Wait for a newly launched GUI window to appear, stabilize, and take focus."""
+    terms = _query_terms_for_target(target_label)
+    deadline = time.monotonic() + max(0.3, timeout)
+    chosen: Any | None = None
+
+    while time.monotonic() < deadline:
+        try:
+            all_wins = gw.getAllWindows()
+        except Exception:
+            all_wins = []
+        new_usable: list[Any] = []
+        matched_usable: list[Any] = []
+        for w in all_wins:
+            title = (w.title or "").strip()
+            low = title.lower()
+            hwnd = int(getattr(w, "_hWnd", 0) or 0)
+            if not hwnd or not title or low in _SKIP_WINDOW_TITLES:
+                continue
+            if getattr(w, "width", 0) < 120 or getattr(w, "height", 0) < 80:
+                continue
+            if hwnd not in before_hwnds:
+                new_usable.append(w)
+            if terms and any(t in low for t in terms):
+                matched_usable.append(w)
+
+        if matched_usable:
+            chosen = next((w for w in matched_usable if int(getattr(w, "_hWnd", 0) or 0) not in before_hwnds), matched_usable[0])
+            break
+        if new_usable:
+            chosen = new_usable[0]
+            break
+        time.sleep(0.08)
+
+    if chosen is None:
+        return None, False, ""
+
+    # Windows 11 Notepad opens bare "Notepad" first and restores prior file tabs ~300-600ms later.
+    if any("notepad" in t for t in terms):
+        settle_deadline = time.monotonic() + 0.65
+        while time.monotonic() < settle_deadline:
+            live_title = _get_hwnd_title(int(getattr(chosen, "_hWnd", 0) or 0)) or (chosen.title or "").strip()
+            if live_title.lower() != "notepad":
+                break
+            time.sleep(0.08)
+
+    focused, verified_title = _focus_and_verify_window(chosen, query_terms=terms)
+    hwnd = int(getattr(chosen, "_hWnd", 0) or 0)
+    final_title = verified_title or _get_hwnd_title(hwnd) or (chosen.title or "").strip()
+    _record_launched_app(target_label, hwnd, final_title)
+    return chosen, focused, final_title
+
+
+def _ensure_clean_notepad_tab_if_restored(win: Any, new_document: bool, verified_title: str) -> str:
+    """Open a clean Untitled tab in Windows 11 Notepad instead of typing into an old restored file."""
+    low = (verified_title or getattr(win, "title", "") or "").lower()
+    if "notepad" not in low:
+        return verified_title
+    is_untitled = "untitled" in low or low.strip() == "notepad"
+    if not new_document and is_untitled:
+        return verified_title
+    if is_untitled and new_document:
+        return verified_title
+
+    # A named file tab (e.g. 'status.txt - Notepad') was restored automatically; open Ctrl+N clean tab.
+    pyautogui.hotkey("ctrl", "n")
+    time.sleep(0.28)
+    hwnd = int(getattr(win, "_hWnd", 0) or 0)
+    updated_title = _get_hwnd_title(hwnd)
+    if updated_title:
+        return updated_title
+    return verified_title
+
+
+def ensure_window_ready_for_input(
+    target_window: str = "",
+    new_document: bool = False,
+    launch_if_missing: bool = False,
+    timeout: float = 3.5,
+) -> tuple[bool, int, str]:
+    """Wait for, focus, and verify foreground keyboard focus on a target window.
+
+    Args:
+        target_window: Window title or app name (empty checks recent launch if foreground is Ultron/empty).
+        new_document: When True for Notepad, ensures a clean Untitled tab is active.
+        launch_if_missing: Launch the named app automatically when no matching window exists.
+        timeout: Seconds to wait for the window and focus verification.
+
+    Returns:
+        Tuple of (focus_verified, hwnd, active_title).
+    """
+    query = target_window.strip()
+    if not query and _last_launched_app_query and (time.monotonic() - _last_launched_app_at) < 12.0:
+        ok_now, fg_hwnd, fg_title = _verify_foreground_window()
+        if not ok_now or (fg_title.lower() in {"", "ultron"}):
+            query = _last_launched_app_query
+        elif _last_launched_hwnd and fg_hwnd == _last_launched_hwnd:
+            final_title = _ensure_clean_notepad_tab_if_restored(
+                type("_Win", (), {"_hWnd": fg_hwnd, "title": fg_title})(),
+                new_document=new_document,
+                verified_title=fg_title,
+            )
+            return True, fg_hwnd, final_title
+
+    if not query:
+        ok_now, fg_hwnd, fg_title = _verify_foreground_window()
+        return (ok_now or sys.platform != "win32"), fg_hwnd, fg_title
+
+    terms = _query_terms_for_target(query)
+    if sys.platform != "win32":
+        return True, 0, query
+
+    deadline = time.monotonic() + max(0.3, timeout)
+    win: Any | None = None
+    while time.monotonic() < deadline:
+        if _last_launched_hwnd and _last_launched_app_query == query.lower() and (time.monotonic() - _last_launched_app_at) < 12.0:
+            fg_ok, fg_hwnd, fg_title = _verify_foreground_window(_last_launched_hwnd, query_terms=terms)
+            if fg_ok:
+                final_title = _ensure_clean_notepad_tab_if_restored(
+                    type("_Win", (), {"_hWnd": fg_hwnd, "title": fg_title})(),
+                    new_document=new_document,
+                    verified_title=fg_title,
+                )
+                return True, fg_hwnd, final_title
+        matches = _find_candidate_windows(terms)
+        if matches:
+            win = matches[0]
+            break
+        if launch_if_missing:
+            launch_app_or_url(query)
+            launch_if_missing = False
+        time.sleep(0.08)
+
+    if win is None:
+        return False, 0, ""
+
+    if any("notepad" in t for t in terms):
+        settle = time.monotonic() + 0.55
+        while time.monotonic() < settle:
+            cur_t = _get_hwnd_title(int(getattr(win, "_hWnd", 0) or 0)) or (win.title or "").strip()
+            if cur_t.lower() != "notepad":
+                break
+            time.sleep(0.08)
+
+    ok, verified_title = _focus_and_verify_window(win, query_terms=terms)
+    hwnd = int(getattr(win, "_hWnd", 0) or 0)
+    if ok:
+        verified_title = _ensure_clean_notepad_tab_if_restored(win, new_document=new_document, verified_title=verified_title)
+        _record_launched_app(query, hwnd, verified_title)
+    return ok, hwnd, verified_title
+
+
 def launch_app_or_url(target: str) -> str:
     """Launch a desktop application, Windows Settings page, folder, Windows URI, or web URL.
 
@@ -488,26 +788,47 @@ def launch_app_or_url(target: str) -> str:
             subprocess.Popen(["xdg-open", str(folder_target)], start_new_session=True)
         return f"Opened folder: {folder_target}"
 
-    alias = APP_ALIASES.get(cleaned.lower(), cleaned)
+    # Prevent accidental duplicate spawns from rapid voice repeats within 2.5s.
+    low_clean = cleaned.lower()
+    if (
+        _last_launched_app_query == low_clean
+        and (time.monotonic() - _last_launched_app_at) < 2.5
+        and _last_launched_hwnd
+    ):
+        ok, _, verified_title = ensure_window_ready_for_input(cleaned, launch_if_missing=False, timeout=1.0)
+        if ok:
+            return f"Focused already-launched '{verified_title or cleaned}'."
+
+    alias = APP_ALIASES.get(low_clean, cleaned)
+    is_browser = any(b in low_clean or b in alias.lower() for b in _BROWSER_NAMES)
+    before_hwnds = _snapshot_window_hwnds() if sys.platform == "win32" else set()
+
+    def _finish_launch(label: str) -> str:
+        _record_browser_launch(label)
+        if is_browser or sys.platform != "win32":
+            return f"Launched '{label}'."
+        win, focused, win_title = _wait_and_focus_launched_window(cleaned, before_hwnds, timeout=3.2)
+        if win is not None and focused:
+            return f"Launched '{label}' (focused '{win_title}')."
+        if win is not None:
+            return f"Launched '{label}' ('{win_title}', foreground focus unverified)."
+        return f"Launched '{label}'."
 
     if sys.platform == "win32" and (alias.endswith(":") or os.path.exists(alias)):
         os.startfile(alias)  # type: ignore[attr-defined]
-        _record_browser_launch(alias)
-        return f"Launched '{alias}'."
+        return _finish_launch(alias)
 
     resolved = shutil.which(alias)
     if resolved:
         subprocess.Popen([resolved], start_new_session=True)
-        _record_browser_launch(alias)
-        return f"Launched '{resolved}'."
+        return _finish_launch(resolved)
 
     # Fall back to installed Start Menu / Desktop shortcuts (Telegram, Spotify, Discord...)
     shortcut = _find_app_shortcut(cleaned)
     if shortcut is not None:
         try:
             os.startfile(str(shortcut))  # type: ignore[attr-defined]
-            _record_browser_launch(shortcut.stem)
-            return f"Launched '{shortcut.stem}'."
+            return _finish_launch(shortcut.stem)
         except OSError:
             pass
 
@@ -515,8 +836,7 @@ def launch_app_or_url(target: str) -> str:
     if installed is not None:
         try:
             subprocess.Popen([str(installed)], start_new_session=True)
-            _record_browser_launch(installed.stem)
-            return f"Launched '{installed.stem}'."
+            return _finish_launch(installed.stem)
         except OSError:
             pass
 
@@ -526,8 +846,7 @@ def launch_app_or_url(target: str) -> str:
         uwp_name, app_id = uwp
         try:
             subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app_id}"], start_new_session=True)
-            _record_browser_launch(uwp_name)
-            return f"Launched '{uwp_name}'."
+            return _finish_launch(uwp_name)
         except OSError:
             pass
 
@@ -540,14 +859,12 @@ def launch_app_or_url(target: str) -> str:
     try:
         parts = shlex.split(alias, posix=(sys.platform != "win32"))
         subprocess.Popen(parts, start_new_session=True)
-        _record_browser_launch(alias)
-        return f"Launched '{alias}'."
+        return _finish_launch(alias)
     except OSError as exc:
         if sys.platform == "win32":
             try:
                 os.startfile(alias)  # type: ignore[attr-defined]
-                _record_browser_launch(alias)
-                return f"Launched '{alias}'."
+                return _finish_launch(alias)
             except OSError as start_exc:
                 return f"Failed to launch '{cleaned}': {start_exc}"
         return f"Failed to launch '{cleaned}': {exc}"

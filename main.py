@@ -14,7 +14,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from core.brain import UltronBrain
+from core.brain import UltronBrain, prefer_editable_source_checkout
 from core.memory import MemoryStore
 from core.paths import ensure_user_data_dirs, get_logs_dir, get_user_data_dir, load_settings, load_user_env
 from core.phrases import is_stop_speech, normalize_text
@@ -37,6 +37,7 @@ def _setup_logging() -> None:
 
 def run_text_mode(once_query: str | None = None) -> int:
     """Run Ultron in interactive rich terminal CLI mode (--text)."""
+    prefer_editable_source_checkout()
     from core.intents import try_local_intent
 
     console = Console()
@@ -141,6 +142,7 @@ def run_ui_demo_mode(auto_close_ms: int | None = None) -> int:
 
 def run_desktop_mode(auto_close_ms: int | None = None) -> int:
     """Launch the full Ultron desktop app (tray + QML orb + voice listener + TTS)."""
+    prefer_editable_source_checkout()
     from PySide6.QtWidgets import QApplication
     from core.intents import try_local_intent
     from core.progress import register_progress_listener, set_progress
@@ -546,6 +548,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     load_user_env()
     _setup_logging()
+    prefer_editable_source_checkout()
     args = parse_args(argv)
 
     if args.self_check:

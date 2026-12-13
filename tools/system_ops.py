@@ -19,6 +19,8 @@ import pyautogui
 import pyperclip
 from PIL import ImageGrab
 
+pyautogui.FAILSAFE = False
+
 from core.paths import ensure_user_data_dirs, get_api_key, get_logs_dir, load_settings, save_settings
 from core.safety import RiskLevel, get_safety_gate
 
@@ -253,16 +255,49 @@ def write_clipboard(text: str) -> str:
     return f"Copied {len(text)} characters to clipboard."
 
 
-def keyboard_action(text: str | None = None, hotkey: str | None = None) -> str:
-    """Type text or press a key / hotkey combination on the active window.
+def keyboard_action(
+    text: str | None = None,
+    hotkey: str | None = None,
+    target_window: str | None = None,
+    new_document: bool = False,
+) -> str:
+    """Type text or press a key / hotkey combination after verifying target window focus.
 
     Args:
         text: Optional literal text string to type on the keyboard.
         hotkey: Optional key or combo like 'enter', 'escape', 'win+d', 'ctrl+c', 'alt+tab'.
+        target_window: Optional window title or app name (e.g. 'notepad') to focus and verify before typing.
+        new_document: When True (or when targeting a freshly opened Notepad with restored tabs), opens a fresh tab first.
 
     Returns:
-        Confirmation message describing the keyboard action performed.
+        Confirmation message describing the verified window and keyboard action performed.
     """
+    from tools.app_control import (
+        _last_launched_app_at,
+        _last_launched_app_query,
+        ensure_window_ready_for_input,
+    )
+    import time as _time
+
+    focused_title = ""
+    if text is not None or (target_window and target_window.strip()):
+        explicit_target = (target_window or "").strip()
+        recent_notepad = (
+            (_last_launched_app_query or "").lower() == "notepad"
+            and (_time.monotonic() - _last_launched_app_at) < 12.0
+        )
+        launch_missing = bool(explicit_target and any(k in explicit_target.lower() for k in ("notepad", "wordpad")))
+        ok_focus, _hwnd, focused_title = ensure_window_ready_for_input(
+            explicit_target,
+            new_document=new_document or (explicit_target.lower() == "notepad") or (not explicit_target and recent_notepad),
+            launch_if_missing=launch_missing,
+            timeout=3.5,
+        )
+        if explicit_target and not ok_focus:
+            return f"Could not verify foreground keyboard focus on target window '{explicit_target}'."
+        if text is not None and sys.platform == "win32" and not ok_focus:
+            return "Could not verify an active non-Ultron target window for keyboard input."
+
     if hotkey:
         combo = [part.strip().lower() for part in hotkey.split("+") if part.strip()]
         if not combo:
@@ -280,11 +315,29 @@ def keyboard_action(text: str | None = None, hotkey: str | None = None) -> str:
             pyautogui.press(combo[0])
         else:
             pyautogui.hotkey(*combo)
-        return f"Pressed {hotkey}."
+        return f"Pressed {hotkey}" + (f" on '{focused_title}'." if focused_title else ".")
 
     if text is not None:
-        pyautogui.write(text, interval=0.01)
-        return f"Typed {len(text)} characters."
+        # Use clipboard paste for multiline or non-ASCII text so Unicode/newlines enter reliably.
+        if "\n" in text or any(ord(ch) > 127 for ch in text):
+            prev_clip: str | None = None
+            try:
+                prev_clip = pyperclip.paste()
+            except Exception:
+                prev_clip = None
+            pyperclip.copy(text)
+            pyautogui.hotkey("ctrl", "v")
+            if prev_clip is not None:
+                import time
+
+                time.sleep(0.08)
+                try:
+                    pyperclip.copy(prev_clip)
+                except Exception:
+                    pass
+        else:
+            pyautogui.write(text, interval=0.01)
+        return f"Typed {len(text)} characters" + (f" into '{focused_title}'." if focused_title else ".")
 
     return "Provide either text or hotkey."
 

@@ -137,7 +137,9 @@ class VoiceListener:
         # Keep only a short live buffer so slow STT never makes commands feel stale.
         self._audio_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=64)
         self._last_dispatch_text = ""
+        self._last_dispatch_norm = ""
         self._last_dispatch_at = 0.0
+        self._last_speaking_ended_at = 0.0
 
         self._oww_model = None
         self._whisper = None
@@ -270,7 +272,7 @@ class VoiceListener:
             self.on_state(state)
 
     def _dispatch(self, text: str) -> None:
-        """Send a transcript to the command handler, dropping noise and duplicates."""
+        """Send a transcript to the command handler, dropping noise, echoes, and duplicates."""
         cleaned = text.strip()
         if not cleaned:
             return
@@ -278,9 +280,26 @@ class VoiceListener:
             return
 
         now = time.monotonic()
-        if cleaned == self._last_dispatch_text and now - self._last_dispatch_at < 3.0:
+        norm = normalize_text(cleaned)
+        # Suppress short spurious Whisper ghost/tail phrases immediately after TTS finishes.
+        if (
+            self._last_speaking_ended_at
+            and (now - self._last_speaking_ended_at) < 0.5
+            and len(norm.split()) <= 3
+            and not is_stop_speech(cleaned)
+        ):
+            logger.debug("Ignored short post-TTS tail noise: %r", cleaned)
             return
+
+        if now - self._last_dispatch_at < 4.0 and self._last_dispatch_norm:
+            if cleaned == self._last_dispatch_text or norm == self._last_dispatch_norm:
+                return
+            if SequenceMatcher(None, norm, self._last_dispatch_norm).ratio() >= 0.86:
+                logger.debug("Ignored near-duplicate voice command %r (prev %r)", cleaned, self._last_dispatch_text)
+                return
+
         self._last_dispatch_text = cleaned
+        self._last_dispatch_norm = norm
         self._last_dispatch_at = now
         self.on_command(cleaned)
 
@@ -425,6 +444,7 @@ class VoiceListener:
         capture_idle_frames = 0
         ambient_samples: list[float] = []
         dynamic_threshold = self.vad_threshold
+        was_speaking_prev = False
 
         max_capture_silence = 5   # ~0.40s pause ends active command
         max_passive_silence = 4   # ~0.32s pause ends passive phrase
@@ -486,6 +506,9 @@ class VoiceListener:
 
                         rms = compute_rms(frame)
                         speaking_now = bool(self.is_speaking and self.is_speaking())
+                        if was_speaking_prev and not speaking_now:
+                            self._last_speaking_ended_at = time.monotonic()
+                        was_speaking_prev = speaking_now
                         # Require stronger voice energy to barge-in while Ultron is speaking so soft
                         # speaker feedback does not spam Whisper CPU every second.
                         eff_thresh = max(0.026, dynamic_threshold * 2.2) if speaking_now else dynamic_threshold

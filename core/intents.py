@@ -11,9 +11,19 @@ import os
 import random
 import re
 from datetime import datetime
+import sys
 
+from core.paths import get_source_repo_dir
 from core.phrases import normalize_text
 from core.progress import get_progress_summary
+
+_repo_root = get_source_repo_dir()
+if _repo_root is not None:
+    _repo_str = str(_repo_root.resolve())
+    if _repo_str in sys.path:
+        sys.path.remove(_repo_str)
+    sys.path.insert(0, _repo_str)
+
 from tools.app_control import (
     APP_ALIASES,
     USER_FOLDER_ALIASES,

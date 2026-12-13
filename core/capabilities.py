@@ -6,6 +6,7 @@ import ast
 import hashlib
 import inspect
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Callable
 
@@ -13,6 +14,9 @@ from core.memory import MemoryStore
 from core.paths import get_source_repo_dir
 
 _PREFIX = "ultron.capability:"
+_HOOK_LOCK = threading.Lock()
+_ACTIVATION_HOOKS: list[Callable[[], list[str]]] = []
+_CAPABILITY_GENERATION = 0
 _HIGH_RISK_MARKERS = (
     "delete", "overwrite", "shell", "python_script", "close_app", "registry",
     "install", "modify_system", "self_promote", "self_rollback", "self_rebuild",
@@ -155,8 +159,57 @@ class CapabilityRegistry:
 
 def capabilities_from_functions(functions: list[Callable[..., Any]], memory: MemoryStore | None = None) -> list[dict[str, Any]]:
     """Convenience helper used during brain startup and tool-registry refresh."""
+    global _CAPABILITY_GENERATION
     registry = CapabilityRegistry(memory=memory)
     try:
-        return registry.sync(functions)
+        records = registry.sync(functions)
+        _CAPABILITY_GENERATION += 1
+        return records
     finally:
         registry.close()
+
+
+def get_capability_generation() -> int:
+    """Return the monotonic count of capability registry synchronizations."""
+    return _CAPABILITY_GENERATION
+
+
+def register_activation_hook(callback: Callable[[], list[str]]) -> None:
+    """Register an active brain callback invoked immediately after a self-change promotion."""
+    with _HOOK_LOCK:
+        if callback not in _ACTIVATION_HOOKS:
+            _ACTIVATION_HOOKS.append(callback)
+
+
+def unregister_activation_hook(callback: Callable[[], list[str]]) -> None:
+    """Remove an activation hook (useful when shutting down or isolating tests)."""
+    with _HOOK_LOCK:
+        if callback in _ACTIVATION_HOOKS:
+            _ACTIVATION_HOOKS.remove(callback)
+
+
+def activate_promoted_capabilities(memory: MemoryStore | None = None) -> dict[str, Any]:
+    """Immediately load promoted tools, sync CapabilityRegistry, and refresh active tool lists."""
+    from core.brain import discover_tools
+
+    hook_ids: list[str] = []
+    with _HOOK_LOCK:
+        hooks = list(_ACTIVATION_HOOKS)
+    for hook in hooks:
+        try:
+            ids = hook()
+            for cid in ids:
+                if cid and cid not in hook_ids:
+                    hook_ids.append(cid)
+        except Exception:
+            continue
+
+    functions = discover_tools("tools", force_source_reload=True)
+    records = capabilities_from_functions(functions, memory=memory)
+    active_ids = [str(rec.get("id", "")) for rec in records if rec.get("id")]
+    return {
+        "capability_count": len(records),
+        "activated_capabilities": active_ids,
+        "hook_updated": bool(hooks),
+        "generation": _CAPABILITY_GENERATION,
+    }

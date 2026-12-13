@@ -6,9 +6,10 @@ localhost and requires an already-installed local coding model.
 
 from __future__ import annotations
 
+import inspect
 import json
 import time
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
@@ -31,6 +32,16 @@ class CodeGenerationProvider(Protocol):
 
     def generate(self, prompt: str, temperature: float, max_tokens: int) -> str:
         """Generate text for a single bounded coding prompt."""
+        ...
+
+    def run_coding_session(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        tools: list[Callable[..., Any]],
+        max_remote_calls: int = 24,
+    ) -> str:
+        """Run a multi-turn tool-calling coding workflow in an isolated worktree."""
         ...
 
 
@@ -102,6 +113,55 @@ class GeminiCodeProvider:
             raise CodeProviderError("Gemini returned an empty code-generation response.")
         return text
 
+    def run_coding_session(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        tools: list[Callable[..., Any]],
+        max_remote_calls: int = 24,
+    ) -> str:
+        """Run an iterative tool-enabled Gemini coding session inside an isolated worktree."""
+        from google.genai import types
+
+        cfg = types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            tools=tools,
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(
+                disable=False,
+                maximum_remote_calls=max(6, min(32, int(max_remote_calls))),
+            ),
+            temperature=0.1,
+            max_output_tokens=8192,
+            thinking_config=types.ThinkingConfig(thinking_level="LOW"),
+        )
+        base_models = [self.model]
+        for alt in ("gemini-3.5-flash", "gemini-3.5-flash-lite"):
+            if alt not in base_models:
+                base_models.append(alt)
+        candidates = base_models + base_models
+
+        last_exc: Exception | None = None
+        for idx, model_name in enumerate(candidates):
+            try:
+                chat = self.client.chats.create(model=model_name, config=cfg)
+                response = chat.send_message(user_prompt)
+                self.model = model_name
+                text = (getattr(response, "text", None) or "").strip()
+                return text or "Coding session completed tool calls."
+            except Exception as exc:
+                last_exc = exc
+                err_txt = str(exc).upper()
+                transient = any(
+                    marker in err_txt
+                    for marker in ("429", "503", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "TIMEOUT", "TIMED OUT", "404", "NOT_FOUND")
+                )
+                if transient and idx < len(candidates) - 1:
+                    time.sleep(1.2 if idx < len(base_models) else 2.2)
+                    continue
+                break
+        assert last_exc is not None
+        raise CodeProviderError(f"Gemini coding session failed: {last_exc.__class__.__name__}: {last_exc}") from last_exc
+
 
 class OllamaCodeProvider:
     """Optional local Ollama backend; HTTP is hard-pinned to loopback."""
@@ -170,6 +230,50 @@ class OllamaCodeProvider:
         if not text:
             raise CodeProviderError("Local coding model returned an empty response.")
         return text
+
+    def run_coding_session(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        tools: list[Callable[..., Any]],
+        max_remote_calls: int = 24,
+    ) -> str:
+        """Execute a bounded JSON tool-dispatch loop against local Ollama."""
+        tool_map = {fn.__name__: fn for fn in tools}
+        tool_docs = "\n".join(
+            f"- {fn.__name__}{inspect.signature(fn)}: {(fn.__doc__ or '').splitlines()[0]}"
+            for fn in tools
+        ) if tools else "(no tools)"
+        transcript = (
+            f"{system_prompt}\n\nAVAILABLE TOOLS:\n{tool_docs}\n\n"
+            "Respond ONLY with JSON: {\"tool\":\"name\",\"args\":{...}} or {\"done\":true,\"summary\":\"...\"}.\n\n"
+            f"TASK:\n{user_prompt}"
+        )
+        for _ in range(max(4, min(20, int(max_remote_calls)))):
+            raw = self.generate(transcript, temperature=0.1, max_tokens=4096)
+            cleaned = raw.strip()
+            if cleaned.startswith("```"):
+                lines = cleaned.splitlines()
+                if len(lines) >= 2:
+                    cleaned = "\n".join(lines[1:-1] if lines[-1].startswith("```") else lines[1:])
+            try:
+                msg = json.loads(cleaned)
+            except json.JSONDecodeError:
+                return raw
+            if msg.get("done"):
+                return str(msg.get("summary", "Completed coding session."))
+            tname = str(msg.get("tool", ""))
+            fn = tool_map.get(tname)
+            if fn is None:
+                transcript += f"\n\nTOOL_ERROR: Unknown tool '{tname}'."
+                continue
+            args = msg.get("args") or {}
+            try:
+                res = fn(**args) if isinstance(args, dict) else fn()
+            except Exception as exc:
+                res = f"Tool error: {exc}"
+            transcript += f"\n\nTOOL_RESULT ({tname}): {json.dumps(res, default=str)[:4000]}"
+        return "Local coding session reached step limit."
 
 
 def get_coding_provider() -> CodeGenerationProvider:
