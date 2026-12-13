@@ -19,6 +19,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from core.architecture import ArchitectureKnowledgeStore
+from core.codebase import CodebaseIndex, get_codebase_index
 from core.coding_providers import CodeProviderError, get_coding_provider
 from core.dev_changelog import append_development_event
 from core.progress import set_progress
@@ -40,8 +42,8 @@ logger = logging.getLogger("ultron.self_engineer")
 
 # Reading is allowed for diagnosis, but autonomous edits are enforced separately
 # by SelfDevelopmentStore and never include UI, theme, shader, or build files.
-_READ_ROOT_DIRS = {"core", "tools", "voice", "ui", "themes", "scripts"}
-_READ_ROOT_FILES = {"main.py", "ultron.spec", "requirements.txt"}
+_READ_ROOT_DIRS = {"core", "tools", "voice", "tests", "ui", "themes", "scripts"}
+_READ_ROOT_FILES = {"main.py", "ultron.spec", "requirements.txt", "installer.iss", "README.md", "GEMINI.md"}
 
 
 def _require_repo_root() -> Path:
@@ -66,27 +68,13 @@ def _resolve_read_file(relative_path: str) -> Path:
 
 
 def list_own_source_files() -> list[str]:
-    """List Ultron source files for read-only architecture inspection.
+    """List Ultron project files for read-only architecture inspection.
 
     Returns:
-        Sorted repository-relative source paths. Listing a UI file does not grant
-        permission to edit it; autonomous edit policy is backend-only.
+        Sorted repository-relative source paths. Listing a UI or protected file
+        does not grant permission to edit it; autonomous edit policy is backend-only.
     """
-    root = _require_repo_root()
-    files: list[str] = []
-    for folder in sorted(_READ_ROOT_DIRS):
-        sub = root / folder
-        if not sub.is_dir():
-            continue
-        for path in sorted(sub.rglob("*")):
-            if path.is_file() and "__pycache__" not in path.parts and path.suffix.lower() in {
-                ".py", ".qml", ".frag", ".json", ".ps1"
-            }:
-                files.append(path.relative_to(root).as_posix())
-    for name in sorted(_READ_ROOT_FILES):
-        if (root / name).is_file():
-            files.append(name)
-    return files
+    return list(get_codebase_index(_require_repo_root()).project_files)
 
 
 def read_own_source(relative_path: str, start_line: int = 1, end_line: int = 180) -> str:
@@ -113,25 +101,127 @@ def read_own_source(relative_path: str, start_line: int = 1, end_line: int = 180
         return f"Could not read source: {exc}"
 
 
-def inspect_own_architecture(query: str = "") -> str:
-    """Build a static dependency/symbol map of Ultron's backend without importing code.
+def inspect_own_architecture(query: str = "") -> dict[str, Any]:
+    """Inspect Ultron's architecture overview, module relationships, and targeted matches.
+
+    Refreshes the static AST index incrementally when source files change (never imports
+    or executes candidate modules) and returns subsystem mappings plus optional matches.
 
     Args:
-        query: Optional feature or module name to find in the backend source.
+        query: Optional feature, subsystem, or symbol name to locate inside the architecture.
 
     Returns:
-        Concise AST-based module, import, and symbol overview. UI files are not indexed for editing.
+        Structured architecture overview, subsystem module map, health status, and optional matches.
     """
-    index = SourceIndex(_require_repo_root()).build()
-    result = index.summary()
+    from core.brain import LAST_TOOL_LOAD_ERRORS
+    from core.capabilities import get_live_capabilities
+
+    idx = get_codebase_index(_require_repo_root())
+    caps = get_live_capabilities(query="", include_retired=False, refresh=False)
+    active_count = sum(1 for c in caps if c.get("status") == "active")
+    overview = idx.get_overview(capability_count=active_count, load_errors=LAST_TOOL_LOAD_ERRORS)
     if query.strip():
-        matches = index.search(query, limit=20)
-        result += "\n\nMatching backend source lines:\n" + ("\n".join(matches) if matches else "No matches found.")
-    return result
+        overview["located_implementations"] = idx.locate_implementation(query, limit=8)
+        overview["code_matches"] = idx.search_code(query, limit=15)
+    return overview
+
+
+def inspect_module_architecture(module_or_path: str) -> dict[str, Any]:
+    """Retrieve exact signatures, docstrings, imports, dependents, and health for one Ultron module.
+
+    Args:
+        module_or_path: Module name or repo path, e.g. 'core/brain.py' or 'tools.app_control'.
+
+    Returns:
+        Detailed AST module breakdown including symbols, project_imports, and imported_by dependents.
+    """
+    idx = get_codebase_index(_require_repo_root())
+    return idx.inspect_module(module_or_path)
+
+
+def locate_implementation(feature_or_symbol: str, limit: int = 10) -> list[dict[str, Any]]:
+    """Locate which Ultron modules and functions implement a feature or symbol.
+
+    Args:
+        feature_or_symbol: Feature description or symbol name (e.g. 'voice recognition', 'SafetyGate', 'capability discovery').
+        limit: Maximum ranked matching modules to return (1-25).
+
+    Returns:
+        Ranked list of matching modules with matched symbols, signatures, and dependency edges.
+    """
+    idx = get_codebase_index(_require_repo_root())
+    return idx.locate_implementation(feature_or_symbol, limit=limit)
+
+
+def audit_codebase_health() -> dict[str, Any]:
+    """Audit Ultron's codebase for syntax errors, unresolved imports, missing packages, or load failures.
+
+    Returns:
+        Diagnostic report of parse errors, unresolved internal/third-party imports, and load errors.
+    """
+    from core.brain import LAST_TOOL_LOAD_ERRORS
+
+    idx = get_codebase_index(_require_repo_root())
+    return idx.audit_health(load_errors=LAST_TOOL_LOAD_ERRORS)
+
+
+def query_architecture_knowledge(
+    query: str = "",
+    category: str = "",
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Retrieve persistent architectural knowledge (module maps, limitations, error patterns, decisions).
+
+    Args:
+        query: Optional search query across architectural knowledge entries.
+        category: Optional category filter ('index', 'implementation', 'discovery', 'limitation', 'error_pattern', 'decision').
+        limit: Maximum entries to return (1-30).
+
+    Returns:
+        Relevant persistent architectural knowledge records separate from chat history.
+    """
+    store = ArchitectureKnowledgeStore()
+    try:
+        idx = get_codebase_index(_require_repo_root())
+        store.sync_with_codebase(idx)
+        return store.retrieve_relevant(query=query, category=category, limit=limit)
+    finally:
+        store.close()
+
+
+def record_architecture_knowledge(
+    title: str,
+    content: str,
+    category: str = "discovery",
+    modules: list[str] | None = None,
+) -> dict[str, Any]:
+    """Persist a verified technical discovery, runtime limitation, or design decision in architecture memory.
+
+    Args:
+        title: Concise title for the architectural knowledge entry.
+        content: Verified technical details, file paths, or constraints.
+        category: One of discovery, limitation, error_pattern, decision, implementation.
+        modules: Optional list of related repository module paths.
+
+    Returns:
+        Saved architectural knowledge record or validation error.
+    """
+    store = ArchitectureKnowledgeStore()
+    try:
+        idx = get_codebase_index(_require_repo_root())
+        return store.record(
+            title=title,
+            content=content,
+            category=category,
+            related_modules=modules,
+            source_fingerprint=idx.fingerprint,
+        )
+    finally:
+        store.close()
 
 
 def search_own_code(query: str, limit: int = 25) -> list[str]:
-    """Search tracked backend source text without importing or executing it.
+    """Search Ultron source text statically without importing or executing it.
 
     Args:
         query: Literal, case-insensitive text to search for.
@@ -140,7 +230,7 @@ def search_own_code(query: str, limit: int = 25) -> list[str]:
     Returns:
         Repository-relative matching lines.
     """
-    return SourceIndex(_require_repo_root()).search(query, limit=limit)
+    return get_codebase_index(_require_repo_root()).search_code(query, limit=limit)
 
 
 _IMPORT_TO_PYPI = {

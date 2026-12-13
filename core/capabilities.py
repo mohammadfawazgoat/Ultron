@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib
+import importlib.util
 import inspect
+import logging
+import re
 import sys
 import threading
 from pathlib import Path
@@ -13,10 +17,15 @@ from typing import Any, Callable
 from core.memory import MemoryStore
 from core.paths import get_source_repo_dir
 
+logger = logging.getLogger("ultron.capabilities")
+
 _PREFIX = "ultron.capability:"
 _HOOK_LOCK = threading.Lock()
 _ACTIVATION_HOOKS: list[Callable[[], list[str]]] = []
+_LIVE_REFRESH_HOOK: Callable[[bool], list[dict[str, Any]]] | None = None
+_RUNTIME_TOOLS: dict[str, Callable[..., Any]] = {}
 _CAPABILITY_GENERATION = 0
+_STDLIB_MODULES: frozenset[str] = getattr(sys, "stdlib_module_names", frozenset())
 _HIGH_RISK_MARKERS = (
     "delete", "overwrite", "shell", "python_script", "close_app", "registry",
     "install", "modify_system", "self_promote", "self_rollback", "self_rebuild",
@@ -33,13 +42,78 @@ def _type_name(annotation: Any) -> str:
 
 def _json_type(annotation_name: str) -> str:
     name = annotation_name.lower()
+    if "list" in name or "tuple" in name or "sequence" in name or "set" in name:
+        return "array"
+    if "dict" in name or "mapping" in name:
+        return "object"
     if "bool" in name:
         return "boolean"
     if any(item in name for item in ("int", "float", "number")):
         return "number"
-    if any(item in name for item in ("list", "tuple", "dict", "mapping")):
-        return "array" if "list" in name or "tuple" in name else "object"
     return "string"
+
+
+def _parse_docstring_sections(doc: str) -> tuple[str, dict[str, str], str]:
+    """Extract summary+body description, Args map, and Returns text from Google-style docstring."""
+    if not doc:
+        return "", {}, ""
+    lines = doc.splitlines()
+    summary_lines: list[str] = []
+    arg_docs: dict[str, str] = {}
+    returns_lines: list[str] = []
+    section = "body"
+    current_arg = ""
+
+    for raw in lines:
+        stripped = raw.strip()
+        low = stripped.lower()
+        if low in {"args:", "arguments:", "parameters:"}:
+            section = "args"
+            current_arg = ""
+            continue
+        if low in {"returns:", "return:"}:
+            section = "returns"
+            current_arg = ""
+            continue
+        if low in {"raises:", "notes:", "note:", "examples:", "example:"}:
+            section = "other"
+            current_arg = ""
+            continue
+
+        if section == "body":
+            if stripped:
+                summary_lines.append(stripped)
+        elif section == "args":
+            m = re.match(r"^\*{0,2}([A-Za-z_][A-Za-z0-9_]*)(?:\s*\([^)]*\))?\s*:\s*(.*)$", stripped)
+            if m:
+                current_arg = m.group(1)
+                arg_docs[current_arg] = m.group(2).strip()
+            elif current_arg and stripped:
+                arg_docs[current_arg] = f"{arg_docs[current_arg]} {stripped}".strip()
+        elif section == "returns":
+            if stripped:
+                returns_lines.append(stripped)
+
+    desc = " ".join(summary_lines[:3])
+    return desc, arg_docs, " ".join(returns_lines)
+
+
+def _infer_constraints(
+    fn_name: str,
+    doc: str,
+    deps: list[str],
+    high_risk: bool,
+) -> list[str]:
+    constraints: list[str] = []
+    if high_risk or "requires confirmation" in doc.lower() or "confirmation" in doc.lower():
+        constraints.append("Requires SafetyGate confirmation when safe/task guard requires it")
+    if any(pkg in deps for pkg in ("ctypes", "winreg", "win32gui", "pygetwindow")) or "windows" in doc.lower():
+        constraints.append("Targets Windows OS environment")
+    if any(pkg in deps for pkg in ("urllib", "requests", "httpx")):
+        constraints.append("Requires public network access; treats remote data as untrusted")
+    if "git" in doc.lower() or "worktree" in doc.lower():
+        constraints.append("Requires clean Git checkout")
+    return constraints
 
 
 def _module_imports(function: Callable[..., Any]) -> list[str]:
@@ -60,38 +134,72 @@ def _module_imports(function: Callable[..., Any]) -> list[str]:
     return sorted(roots)
 
 
+def _safe_default_repr(val: Any) -> str | None:
+    if val is inspect.Signature.empty:
+        return None
+    if isinstance(val, (str, int, float, bool)) or val is None:
+        return repr(val)
+    return str(val)[:80]
+
+
 class CapabilityRegistry:
-    """Stores source-derived IDs, schemas, dependencies, tests, and version hashes."""
+    """Stores source-derived IDs, schemas, dependencies, availability, constraints, and version hashes."""
 
     def __init__(self, memory: MemoryStore | None = None) -> None:
         self._owns_memory = memory is None
         self.memory = memory or MemoryStore()
         self.repo_root = get_source_repo_dir()
 
-    def sync(self, functions: list[Callable[..., Any]]) -> list[dict[str, Any]]:
+    def sync(
+        self,
+        functions: list[Callable[..., Any]],
+        *,
+        load_errors: dict[str, str] | None = None,
+    ) -> list[dict[str, Any]]:
         records: list[dict[str, Any]] = []
         current_ids: set[str] = set()
+        seen_names: set[str] = set()
+        batch: list[tuple[str, Any]] = []
+
         for function in functions:
+            if function.__name__ in seen_names:
+                logger.warning("Duplicate capability name skipped: %s.%s", function.__module__, function.__name__)
+                continue
+            seen_names.add(function.__name__)
             module_name = function.__module__
             capability_id = f"{module_name}.{function.__name__}"
             current_ids.add(capability_id)
+
             signature = inspect.signature(function)
+            doc = inspect.getdoc(function) or ""
+            desc, arg_docs, return_desc = _parse_docstring_sections(doc)
+
             parameters: list[dict[str, Any]] = []
             for parameter in signature.parameters.values():
                 annotation = _type_name(parameter.annotation)
-                parameters.append(
-                    {
-                        "name": parameter.name,
-                        "type": annotation,
-                        "json_type": _json_type(annotation),
-                        "required": parameter.default is inspect.Signature.empty,
-                    }
-                )
+                param_entry: dict[str, Any] = {
+                    "name": parameter.name,
+                    "type": annotation,
+                    "json_type": _json_type(annotation),
+                    "required": parameter.default is inspect.Signature.empty,
+                }
+                if parameter.default is not inspect.Signature.empty:
+                    param_entry["default"] = _safe_default_repr(parameter.default)
+                if parameter.name in arg_docs:
+                    param_entry["description"] = arg_docs[parameter.name]
+                parameters.append(param_entry)
+
             module = inspect.getmodule(function)
             file_path = Path(module.__file__).resolve() if module and module.__file__ else None
             relative = ""
             version_hash = ""
             test_path = ""
+            line_no: int | None = None
+            try:
+                line_no = inspect.getsourcelines(function)[1]
+            except (OSError, TypeError):
+                line_no = getattr(getattr(function, "__code__", None), "co_firstlineno", None)
+
             if file_path and self.repo_root is not None:
                 try:
                     relative = file_path.relative_to(self.repo_root).as_posix()
@@ -105,64 +213,142 @@ class CapabilityRegistry:
                     candidate_test = self.repo_root / "tests" / f"test_{file_path.stem}.py"
                     if candidate_test.is_file():
                         test_path = candidate_test.relative_to(self.repo_root).as_posix()
-            doc = inspect.getdoc(function) or ""
+            elif file_path:
+                relative = file_path.name
+
+            deps = _module_imports(function)
+            third_party = [
+                d for d in deps
+                if d not in _STDLIB_MODULES and d not in {"__future__", "core", "tools", "voice", "ui", "tests"}
+            ]
+            missing_deps: list[str] = []
+            for pkg in third_party:
+                try:
+                    if importlib.util.find_spec(pkg) is None:
+                        missing_deps.append(pkg)
+                except (ValueError, ImportError):
+                    missing_deps.append(pkg)
+
             high_risk = any(marker in function.__name__.lower() for marker in _HIGH_RISK_MARKERS)
+            constraints = _infer_constraints(function.__name__, doc, deps, high_risk)
+
             record = {
                 "id": capability_id,
+                "name": function.__name__,
                 "description": doc.splitlines()[0] if doc else "",
+                "detail": desc,
                 "module": module_name,
                 "implementation": relative,
+                "line": line_no,
                 "version": version_hash,
                 "input_schema": parameters,
                 "output_type": _type_name(signature.return_annotation),
-                "dependencies": _module_imports(function),
+                "return_format": return_desc or _type_name(signature.return_annotation),
+                "dependencies": deps,
+                "third_party_dependencies": third_party,
+                "missing_dependencies": missing_deps,
                 "tests": test_path,
+                "constraints": constraints,
                 "permissions": "SafetyGate confirmation" if high_risk else "standard Ultron tool policy",
                 "status": "active",
             }
-            self.memory.set_preference(_PREFIX + capability_id, record)
+            batch.append((_PREFIX + capability_id, record))
             records.append(record)
+
+        for mod_name, err_msg in sorted((load_errors or {}).items()):
+            err_id = f"{mod_name}.__module__"
+            current_ids.add(err_id)
+            err_record = {
+                "id": err_id,
+                "name": mod_name,
+                "description": f"Unavailable module (failed to import): {err_msg}",
+                "module": mod_name,
+                "implementation": mod_name.replace(".", "/") + ".py",
+                "input_schema": [],
+                "output_type": "error",
+                "return_format": err_msg,
+                "dependencies": [],
+                "third_party_dependencies": [],
+                "missing_dependencies": [],
+                "tests": "",
+                "constraints": ["Module failed to import at runtime"],
+                "permissions": "unavailable",
+                "status": "unavailable",
+                "error": err_msg,
+            }
+            batch.append((_PREFIX + err_id, err_record))
 
         all_preferences = self.memory.get_all_preferences()
         for key, record in all_preferences.items():
             if not key.startswith(_PREFIX) or not isinstance(record, dict):
                 continue
             capability_id = str(record.get("id", key[len(_PREFIX):]))
-            if capability_id not in current_ids and record.get("status") == "active":
-                record["status"] = "retired"
-                self.memory.set_preference(key, record)
+            if capability_id not in current_ids and record.get("status") in {"active", "unavailable"}:
+                updated = dict(record)
+                updated["status"] = "retired"
+                batch.append((key, updated))
+
+        self.memory.set_preferences_batch(batch)
         return records
 
-    def list(self, query: str = "", include_retired: bool = False) -> list[dict[str, Any]]:
+    def list(
+        self,
+        query: str = "",
+        include_retired: bool = False,
+        include_unavailable: bool = True,
+    ) -> list[dict[str, Any]]:
         needle = query.strip().casefold()
         preferences = self.memory.get_all_preferences()
         records = [
             value for key, value in preferences.items()
             if key.startswith(_PREFIX) and isinstance(value, dict)
         ]
+        allowed_statuses = {"active"}
+        if include_unavailable:
+            allowed_statuses.add("unavailable")
+        if include_retired:
+            allowed_statuses.add("retired")
         records = [
             item for item in records
-            if (include_retired or item.get("status") == "active")
-            and (not needle or needle in f"{item.get('id', '')} {item.get('description', '')}".casefold())
+            if item.get("status") in allowed_statuses
+            and (
+                not needle
+                or needle in (
+                    f"{item.get('id', '')} {item.get('name', '')} {item.get('module', '')} "
+                    f"{item.get('implementation', '')} {item.get('description', '')}"
+                ).casefold()
+            )
         ]
         records.sort(key=lambda item: str(item.get("id", "")))
         return records
 
     def get(self, capability_id: str) -> dict[str, Any] | None:
-        value = self.memory.get_preference(_PREFIX + capability_id.strip())
-        return value if isinstance(value, dict) else None
+        cleaned = capability_id.strip()
+        value = self.memory.get_preference(_PREFIX + cleaned)
+        if isinstance(value, dict):
+            return value
+        # Allow short lookup by bare function name
+        for rec in self.list(include_retired=True):
+            if rec.get("name") == cleaned or str(rec.get("id", "")).endswith(f".{cleaned}"):
+                return rec
+        return None
 
     def close(self) -> None:
         if self._owns_memory:
             self.memory.close()
 
 
-def capabilities_from_functions(functions: list[Callable[..., Any]], memory: MemoryStore | None = None) -> list[dict[str, Any]]:
+def capabilities_from_functions(
+    functions: list[Callable[..., Any]],
+    memory: MemoryStore | None = None,
+    *,
+    load_errors: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
     """Convenience helper used during brain startup and tool-registry refresh."""
     global _CAPABILITY_GENERATION
     registry = CapabilityRegistry(memory=memory)
     try:
-        records = registry.sync(functions)
+        records = registry.sync(functions, load_errors=load_errors)
         _CAPABILITY_GENERATION += 1
         return records
     finally:
@@ -172,6 +358,40 @@ def capabilities_from_functions(functions: list[Callable[..., Any]], memory: Mem
 def get_capability_generation() -> int:
     """Return the monotonic count of capability registry synchronizations."""
     return _CAPABILITY_GENERATION
+
+
+def register_live_refresh_hook(callback: Callable[[bool], list[dict[str, Any]]] | None) -> None:
+    """Register the active UltronBrain capability catalog callback for live queries."""
+    global _LIVE_REFRESH_HOOK
+    with _HOOK_LOCK:
+        _LIVE_REFRESH_HOOK = callback
+
+
+def register_runtime_tool(func: Callable[..., Any]) -> dict[str, Any]:
+    """Dynamically register an in-process typed callable tool without restarting Ultron."""
+    if not callable(func) or not getattr(func, "__name__", None):
+        raise ValueError("Capability must be a named callable function.")
+    if not inspect.getdoc(func):
+        raise ValueError(f"Dynamic tool '{func.__name__}' requires a docstring.")
+    with _HOOK_LOCK:
+        _RUNTIME_TOOLS[func.__name__] = func
+    result = activate_promoted_capabilities()
+    return {"registered": f"{func.__module__}.{func.__name__}", **result}
+
+
+def unregister_runtime_tool(name: str) -> bool:
+    """Remove a previously runtime-registered tool callable."""
+    with _HOOK_LOCK:
+        existed = _RUNTIME_TOOLS.pop(name.strip(), None) is not None
+    if existed:
+        activate_promoted_capabilities()
+    return existed
+
+
+def get_registered_runtime_tools() -> list[Callable[..., Any]]:
+    """Return runtime-registered callable tools ordered by name."""
+    with _HOOK_LOCK:
+        return [fn for _, fn in sorted(_RUNTIME_TOOLS.items())]
 
 
 def register_activation_hook(callback: Callable[[], list[str]]) -> None:
@@ -190,7 +410,7 @@ def unregister_activation_hook(callback: Callable[[], list[str]]) -> None:
 
 def activate_promoted_capabilities(memory: MemoryStore | None = None) -> dict[str, Any]:
     """Immediately load promoted tools, sync CapabilityRegistry, and refresh active tool lists."""
-    from core.brain import discover_tools
+    from core.brain import LAST_TOOL_LOAD_ERRORS, discover_tools
 
     hook_ids: list[str] = []
     with _HOOK_LOCK:
@@ -205,7 +425,10 @@ def activate_promoted_capabilities(memory: MemoryStore | None = None) -> dict[st
             continue
 
     functions = discover_tools("tools", force_source_reload=True)
-    records = capabilities_from_functions(functions, memory=memory)
+    for rt_fn in get_registered_runtime_tools():
+        if rt_fn.__name__ not in {f.__name__ for f in functions}:
+            functions.append(rt_fn)
+    records = capabilities_from_functions(functions, memory=memory, load_errors=LAST_TOOL_LOAD_ERRORS)
     active_ids = [str(rec.get("id", "")) for rec in records if rec.get("id")]
     return {
         "capability_count": len(records),
@@ -213,3 +436,50 @@ def activate_promoted_capabilities(memory: MemoryStore | None = None) -> dict[st
         "hook_updated": bool(hooks),
         "generation": _CAPABILITY_GENERATION,
     }
+
+
+def get_live_capabilities(
+    query: str = "",
+    include_retired: bool = False,
+    refresh: bool = True,
+) -> list[dict[str, Any]]:
+    """Return the most up-to-date capabilities from the running brain or fresh discovery."""
+    from core.brain import LAST_TOOL_LOAD_ERRORS, discover_tools
+
+    with _HOOK_LOCK:
+        live_hook = _LIVE_REFRESH_HOOK
+
+    if refresh and live_hook is not None:
+        try:
+            live_records = live_hook(False)
+            if isinstance(live_records, list) and not include_retired:
+                needle = query.strip().casefold()
+                filtered = [
+                    item for item in live_records
+                    if isinstance(item, dict)
+                    and item.get("status") in {"active", "unavailable"}
+                    and (
+                        not needle
+                        or needle in (
+                            f"{item.get('id', '')} {item.get('name', '')} {item.get('module', '')} "
+                            f"{item.get('implementation', '')} {item.get('description', '')}"
+                        ).casefold()
+                    )
+                ]
+                filtered.sort(key=lambda item: str(item.get("id", "")))
+                return filtered
+        except Exception:
+            pass
+
+    if live_hook is None and refresh:
+        functions = discover_tools("tools", force_source_reload=True)
+        for rt_fn in get_registered_runtime_tools():
+            if rt_fn.__name__ not in {f.__name__ for f in functions}:
+                functions.append(rt_fn)
+        capabilities_from_functions(functions, load_errors=LAST_TOOL_LOAD_ERRORS)
+
+    registry = CapabilityRegistry()
+    try:
+        return registry.list(query=query, include_retired=include_retired, include_unavailable=True)
+    finally:
+        registry.close()

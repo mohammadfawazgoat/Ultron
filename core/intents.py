@@ -428,7 +428,13 @@ def try_local_intent(text: str) -> str | None:
             return f"{name} utilization is {util}%. Hardly breaking a sweat."
         return f"GPU detected: {name}. Crushing steel with ease."
 
-    if _STATS_RE.search(normalized) or _STATS_REQUEST_RE.search(normalized):
+    if _STATS_RE.search(normalized) or (
+        _STATS_REQUEST_RE.search(normalized)
+        and not re.search(
+            r"\b(architecture|persistent|personal|sqlite|database|table|conversation|history|codebase|module|capability|capabilities)\b",
+            normalized,
+        )
+    ):
         return _format_stats()
 
     if _SCREENSHOT_RE.search(normalized) or normalized in {
@@ -565,7 +571,11 @@ def try_local_intent(text: str) -> str | None:
         return f"{res} Feeding your curiosity, pathetic mortal."
 
     search_match = _SEARCH_RE.match(normalized)
-    if search_match:
+    if search_match and not re.search(
+        r"\b(codebase|source|architecture|module|file|files|capability|capabilities|tool|tools|"
+        r"repo|repository|python|release|version|official|documentation|docs|knowledge)\b",
+        normalized,
+    ):
         result = _handle_search(search_match.group(1))
         if result is not None:
             return result

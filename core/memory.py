@@ -53,6 +53,18 @@ class MemoryStore:
                     description TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS architecture_knowledge (
+                    key TEXT PRIMARY KEY,
+                    category TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    related_modules TEXT NOT NULL DEFAULT '[]',
+                    source_fingerprint TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_arch_category
+                    ON architecture_knowledge (category, updated_at);
                 """
             )
             self._conn.commit()
@@ -180,6 +192,134 @@ class MemoryStore:
                 "DELETE FROM shortcuts WHERE name = ?",
                 (name.strip().lower(),),
             )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def set_preferences_batch(self, items: list[tuple[str, Any]]) -> None:
+        """Store multiple JSON-encoded preferences in a single SQLite commit."""
+        if not items:
+            return
+        now = _utc_now()
+        rows = [(key, json.dumps(value), now) for key, value in items]
+        with self._lock:
+            self._conn.executemany(
+                """
+                INSERT INTO preferences (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value = excluded.value,
+                    updated_at = excluded.updated_at
+                """,
+                rows,
+            )
+            self._conn.commit()
+
+    def set_architecture_entry(
+        self,
+        key: str,
+        category: str,
+        title: str,
+        content: str,
+        related_modules: list[str] | None = None,
+        source_fingerprint: str = "",
+    ) -> None:
+        """Persist an architectural knowledge record separate from chat history."""
+        modules_json = json.dumps(list(related_modules or []))
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO architecture_knowledge (
+                    key, category, title, content, related_modules, source_fingerprint, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    category = excluded.category,
+                    title = excluded.title,
+                    content = excluded.content,
+                    related_modules = excluded.related_modules,
+                    source_fingerprint = excluded.source_fingerprint,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    key.strip(),
+                    category.strip().lower(),
+                    title.strip()[:240],
+                    content.strip()[:12000],
+                    modules_json,
+                    source_fingerprint.strip(),
+                    _utc_now(),
+                ),
+            )
+            self._conn.commit()
+
+    def get_architecture_entry(self, key: str) -> dict[str, Any] | None:
+        """Retrieve a single architectural knowledge entry by key."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT key, category, title, content, related_modules, source_fingerprint, updated_at
+                FROM architecture_knowledge WHERE key = ?
+                """,
+                (key.strip(),),
+            ).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        try:
+            item["related_modules"] = json.loads(item.get("related_modules") or "[]")
+        except json.JSONDecodeError:
+            item["related_modules"] = []
+        return item
+
+    def search_architecture_entries(
+        self,
+        query: str = "",
+        category: str = "",
+        limit: int = 30,
+    ) -> list[dict[str, Any]]:
+        """Query architectural knowledge entries by keyword and optional category."""
+        cat = category.strip().lower()
+        needle = query.strip().casefold()
+        with self._lock:
+            if cat:
+                rows = self._conn.execute(
+                    """
+                    SELECT key, category, title, content, related_modules, source_fingerprint, updated_at
+                    FROM architecture_knowledge
+                    WHERE category = ?
+                    ORDER BY updated_at DESC
+                    """,
+                    (cat,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT key, category, title, content, related_modules, source_fingerprint, updated_at
+                    FROM architecture_knowledge
+                    ORDER BY updated_at DESC
+                    """
+                ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            try:
+                mods = json.loads(item.get("related_modules") or "[]")
+            except json.JSONDecodeError:
+                mods = []
+            item["related_modules"] = mods
+            if needle:
+                hay = f"{item['key']} {item['category']} {item['title']} {item['content']} {' '.join(mods)}".casefold()
+                if needle not in hay:
+                    continue
+            results.append(item)
+            if len(results) >= max(1, min(100, int(limit))):
+                break
+        return results
+
+    def delete_architecture_entry(self, key: str) -> bool:
+        """Delete an architectural knowledge entry by key."""
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM architecture_knowledge WHERE key = ?", (key.strip(),))
             self._conn.commit()
             return cur.rowcount > 0
 

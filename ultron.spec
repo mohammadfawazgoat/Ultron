@@ -52,6 +52,8 @@ hiddenimports += [
     "core.task_runs",
     "core.coding_providers",
     "core.capabilities",
+    "core.codebase",
+    "core.architecture",
     "core.dev_changelog",
     "core.improvement",
     "core.selfdev",

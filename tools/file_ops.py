@@ -9,7 +9,19 @@ from core.safety import RiskLevel, get_safety_gate
 
 
 def _resolve_path(raw_path: str) -> Path:
-    return Path(raw_path).expanduser().resolve()
+    raw = raw_path.strip()
+    norm = raw.replace("\\", "/")
+    lower = norm.lower()
+    for folder_name in ("Desktop", "Downloads", "Documents"):
+        prefix = folder_name.lower()
+        if lower == prefix or lower.startswith(f"{prefix}/"):
+            rel_rest = norm[len(folder_name) :].lstrip("/")
+            candidate_cwd = Path(raw).resolve()
+            if not candidate_cwd.exists():
+                home_dir = Path.home() / folder_name
+                if home_dir.is_dir():
+                    return (home_dir / rel_rest).resolve() if rel_rest else home_dir.resolve()
+    return Path(raw).expanduser().resolve()
 
 
 def search_files(
