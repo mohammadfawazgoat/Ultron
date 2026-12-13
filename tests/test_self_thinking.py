@@ -288,6 +288,7 @@ class SelfThinkingRoutingTests(unittest.TestCase):
         try:
             with (
                 patch("sounddevice.query_devices", return_value=fake_devices),
+                patch("sounddevice.check_input_settings", return_value=None),
                 patch("tools.system_ops.load_settings", return_value={"input_device": "", "output_device": ""}),
                 patch("tools.system_ops.save_settings", side_effect=lambda d: saved.update(d)),
             ):
@@ -297,6 +298,45 @@ class SelfThinkingRoutingTests(unittest.TestCase):
                 self.assertEqual(reloaded[-1], ("Microphone (TestMic)", ""))
         finally:
             system_ops._register_audio_device_reload_callback(None)
+
+    def test_voice_listener_processes_queued_frames_and_dispatches(self) -> None:
+        from unittest.mock import MagicMock, patch
+        import numpy as np
+        from voice.listener import FRAME_SAMPLES, VoiceListener
+
+        heard: list[str] = []
+
+        class _FakeStream:
+            def __enter__(self_stream):
+                return self_stream
+
+            def __exit__(self_stream, *args):
+                return False
+
+        with (
+            patch("voice.listener.sd.query_devices", return_value={"name": "FakeMic", "max_input_channels": 1}),
+            patch("voice.listener.sd.InputStream", return_value=_FakeStream()),
+        ):
+            listener = VoiceListener(on_command=heard.append, always_listen=True)
+            listener._init_models = lambda: None
+            listener._transcribe = lambda pcm: "open notepad"
+
+            loud = np.full(FRAME_SAMPLES, 4000, dtype=np.int16)
+            silent = np.zeros(FRAME_SAMPLES, dtype=np.int16)
+            for _ in range(4):
+                listener._audio_queue.put(loud)
+            for _ in range(5):
+                listener._audio_queue.put(silent)
+
+            def _stop_after_dispatch(text: str) -> None:
+                heard.append(text)
+                listener._stop_event.set()
+
+            listener.on_command = _stop_after_dispatch
+            listener._run_loop()
+
+        self.assertEqual(heard, ["open notepad"])
+
 
 
 

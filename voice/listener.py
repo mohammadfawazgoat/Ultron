@@ -471,174 +471,179 @@ class VoiceListener:
                         except queue.Empty:
                             continue
 
-                    if self._paused_event.is_set():
-                        continue
+                        if self._paused_event.is_set():
+                            continue
 
-                    raw = _raw_rms(frame)
-                    # Calibrate only on quiet frames; never learn a user's opening
-                    # word as the background noise floor and then clip it out.
-                    if len(ambient_samples) < 8 and raw < self.vad_threshold:
-                        ambient_samples.append(raw)
-                        if len(ambient_samples) == 8:
-                            noise_floor = float(np.median(ambient_samples))
-                            dynamic_threshold = max(0.006, min(0.025, max(self.vad_threshold, noise_floor * 2.4)))
-                            logger.info("Calibrated mic VAD threshold=%.4f (noise_floor=%.4f)", dynamic_threshold, noise_floor)
+                        raw = _raw_rms(frame)
+                        # Calibrate only on quiet frames; never learn a user's opening
+                        # word as the background noise floor and then clip it out.
+                        if len(ambient_samples) < 8 and raw < self.vad_threshold:
+                            ambient_samples.append(raw)
+                            if len(ambient_samples) == 8:
+                                noise_floor = float(np.median(ambient_samples))
+                                dynamic_threshold = max(0.006, min(0.025, max(self.vad_threshold, noise_floor * 2.4)))
+                                logger.info("Calibrated mic VAD threshold=%.4f (noise_floor=%.4f)", dynamic_threshold, noise_floor)
 
-                    rms = compute_rms(frame)
-                    speaking_now = bool(self.is_speaking and self.is_speaking())
-                    # Require stronger voice energy to barge-in while Ultron is speaking so soft
-                    # speaker feedback does not spam Whisper CPU every second.
-                    eff_thresh = max(0.026, dynamic_threshold * 2.2) if speaking_now else dynamic_threshold
-                    is_voiced = raw > eff_thresh
+                        rms = compute_rms(frame)
+                        speaking_now = bool(self.is_speaking and self.is_speaking())
+                        # Require stronger voice energy to barge-in while Ultron is speaking so soft
+                        # speaker feedback does not spam Whisper CPU every second.
+                        eff_thresh = max(0.026, dynamic_threshold * 2.2) if speaking_now else dynamic_threshold
+                        is_voiced = raw > eff_thresh
 
-                    if capturing_command:
-                        self._emit_level(rms)
+                        if capturing_command:
+                            self._emit_level(rms)
+                            if not speech_frames:
+                                if is_voiced:
+                                    speech_frames.extend(pre_roll)
+                                    speech_frames.append(frame)
+                                    silence_count = 0
+                                else:
+                                    pre_roll.append(frame)
+                                    capture_idle_frames += 1
+                                    # Cancel listening after ~7 seconds if user stays silent
+                                    if capture_idle_frames >= 88:
+                                        capturing_command = False
+                                        capture_idle_frames = 0
+                                        self._emit_level(0.0)
+                                        self._emit_state("idle")
+                                continue
+
+                            speech_frames.append(frame)
+                            if is_voiced:
+                                silence_count = 0
+                            else:
+                                silence_count += 1
+
+                            if silence_count >= max_capture_silence or len(speech_frames) >= 160:
+                                pcm = np.concatenate(speech_frames)
+                                was_barge_in = captured_during_speech
+                                captured_during_speech = False
+                                speech_frames.clear()
+                                pre_roll.clear()
+                                silence_count = 0
+                                capture_idle_frames = 0
+                                capturing_command = False
+                                self._emit_level(0.0)
+                                if len(pcm) >= FRAME_SAMPLES * min_speech_frames:
+                                    transcript = self._transcribe(pcm)
+                                    logger.info("Heard (active): %r", transcript)
+                                    if transcript:
+                                        if was_barge_in and not is_stop_speech(transcript) and self.is_tts_echo(transcript):
+                                            logger.debug("Ignored TTS echo during barge-in capture.")
+                                            self._emit_state("idle")
+                                        else:
+                                            self._dispatch(transcript)
+                                    else:
+                                        self._emit_state("idle")
+                                else:
+                                    self._emit_state("idle")
+                            continue
+
+                        # Passive stage
+                        if self._use_oww and self._oww_model is not None:
+                            preds = self._oww_model.predict(frame)
+                            if any(score >= 0.5 for score in preds.values()):
+                                self._oww_model.reset()
+                                capturing_command = True
+                                captured_during_speech = bool(self.is_speaking and self.is_speaking())
+                                speech_frames.clear()
+                                silence_count = 0
+                                capture_idle_frames = 0
+                                self._emit_state("listening")
+                                _play_wake_chime()
+                                if self.on_wake is not None:
+                                    self.on_wake()
+                                continue
+
+                        # Energy-VAD utterance segmentation -> direct / confirmation / wake phrase
                         if not speech_frames:
                             if is_voiced:
+                                captured_during_speech = bool(self.is_speaking and self.is_speaking())
                                 speech_frames.extend(pre_roll)
                                 speech_frames.append(frame)
                                 silence_count = 0
+                                if self.always_listen:
+                                    self._emit_state("listening")
+                                self._emit_level(rms * 0.65)
                             else:
                                 pre_roll.append(frame)
-                                capture_idle_frames += 1
-                                # Cancel listening after ~7 seconds if user stays silent
-                                if capture_idle_frames >= 88:
-                                    capturing_command = False
-                                    capture_idle_frames = 0
-                                    self._emit_level(0.0)
-                                    self._emit_state("idle")
-                            continue
-
-                        speech_frames.append(frame)
-                        if is_voiced:
-                            silence_count = 0
                         else:
-                            silence_count += 1
-
-                        if silence_count >= max_capture_silence or len(speech_frames) >= 160:
-                            pcm = np.concatenate(speech_frames)
-                            was_barge_in = captured_during_speech
-                            captured_during_speech = False
-                            speech_frames.clear()
-                            pre_roll.clear()
-                            silence_count = 0
-                            capture_idle_frames = 0
-                            capturing_command = False
-                            self._emit_level(0.0)
-                            if len(pcm) >= FRAME_SAMPLES * min_speech_frames:
-                                transcript = self._transcribe(pcm)
-                                logger.info("Heard (active): %r", transcript)
-                                if transcript:
-                                    if was_barge_in and not is_stop_speech(transcript) and self.is_tts_echo(transcript):
-                                        logger.debug("Ignored TTS echo during barge-in capture.")
-                                        self._emit_state("idle")
-                                    else:
-                                        self._dispatch(transcript)
-                                else:
-                                    self._emit_state("idle")
-                            else:
-                                self._emit_state("idle")
-                        continue
-
-                    # Passive stage
-                    if self._use_oww and self._oww_model is not None:
-                        preds = self._oww_model.predict(frame)
-                        if any(score >= 0.5 for score in preds.values()):
-                            self._oww_model.reset()
-                            capturing_command = True
-                            captured_during_speech = bool(self.is_speaking and self.is_speaking())
-                            speech_frames.clear()
-                            silence_count = 0
-                            capture_idle_frames = 0
-                            self._emit_state("listening")
-                            _play_wake_chime()
-                            if self.on_wake is not None:
-                                self.on_wake()
-                            continue
-
-                    # Energy-VAD utterance segmentation -> direct / confirmation / wake phrase
-                    if not speech_frames:
-                        if is_voiced:
-                            captured_during_speech = bool(self.is_speaking and self.is_speaking())
-                            speech_frames.extend(pre_roll)
                             speech_frames.append(frame)
-                            silence_count = 0
-                            if self.always_listen:
-                                self._emit_state("listening")
                             self._emit_level(rms * 0.65)
-                        else:
-                            pre_roll.append(frame)
-                    else:
-                        speech_frames.append(frame)
-                        self._emit_level(rms * 0.65)
-                        if is_voiced:
-                            silence_count = 0
-                        else:
-                            silence_count += 1
+                            if is_voiced:
+                                silence_count = 0
+                            else:
+                                silence_count += 1
 
-                        if silence_count >= max_passive_silence or len(speech_frames) >= 140:
-                            pcm = np.concatenate(speech_frames)
-                            was_barge_in = captured_during_speech
-                            captured_during_speech = False
-                            speech_frames.clear()
-                            pre_roll.clear()
-                            silence_count = 0
-                            self._emit_level(0.0)
-                            if len(pcm) >= FRAME_SAMPLES * min_speech_frames:
-                                text = self._transcribe(pcm)
-                                if not text:
-                                    if self.always_listen:
-                                        self._emit_state("idle")
-                                    continue
+                            if silence_count >= max_passive_silence or len(speech_frames) >= 140:
+                                pcm = np.concatenate(speech_frames)
+                                was_barge_in = captured_during_speech
+                                captured_during_speech = False
+                                speech_frames.clear()
+                                pre_roll.clear()
+                                silence_count = 0
+                                self._emit_level(0.0)
+                                if len(pcm) >= FRAME_SAMPLES * min_speech_frames:
+                                    text = self._transcribe(pcm)
+                                    if not text:
+                                        if self.always_listen:
+                                            self._emit_state("idle")
+                                        continue
 
-                                pending_confirm = (
-                                    self.has_pending_confirm()
-                                    if self.has_pending_confirm is not None
-                                    else False
-                                )
-                                speaking = (
-                                    self.is_speaking()
-                                    if self.is_speaking is not None
-                                    else False
-                                )
-                                # Permit barge-in while Ultron speaks. Compare against
-                                # recent TTS chunks first so speaker echo is not treated
-                                # as a new user command.
-                                if speaking or was_barge_in:
-                                    if is_stop_speech(text):
-                                        logger.info("Heard (barge stop): %r", text)
+                                    pending_confirm = (
+                                        self.has_pending_confirm()
+                                        if self.has_pending_confirm is not None
+                                        else False
+                                    )
+                                    speaking = (
+                                        self.is_speaking()
+                                        if self.is_speaking is not None
+                                        else False
+                                    )
+                                    # Permit barge-in while Ultron speaks. Compare against
+                                    # recent TTS chunks first so speaker echo is not treated
+                                    # as a new user command.
+                                    if speaking or was_barge_in:
+                                        if is_stop_speech(text):
+                                            logger.info("Heard (barge stop): %r", text)
+                                            self._dispatch(text)
+                                        elif self.is_tts_echo(text):
+                                            logger.debug("Ignored transcript matching recent TTS.")
+                                            self._emit_state("idle")
+                                        else:
+                                            logger.info("Heard (barge-in): %r", text)
+                                            self._dispatch(text)
+                                        continue
+
+                                    if self.always_listen or pending_confirm:
+                                        logger.info("Heard (direct): %r", text)
                                         self._dispatch(text)
-                                    elif self.is_tts_echo(text):
-                                        logger.debug("Ignored transcript matching recent TTS.")
-                                        self._emit_state("idle")
-                                    else:
-                                        logger.info("Heard (barge-in): %r", text)
-                                        self._dispatch(text)
-                                    continue
+                                        continue
 
-                                if self.always_listen or pending_confirm:
-                                    logger.info("Heard (direct): %r", text)
-                                    self._dispatch(text)
-                                    continue
-
-                                matched, cmd = self._matches_wake_phrase(text)
-                                logger.info("Heard (wake=%s): %r -> cmd=%r", matched, text, cmd)
-                                if matched:
-                                    if cmd:
-                                        self._dispatch(cmd)
-                                    else:
-                                        capturing_command = True
-                                        capture_idle_frames = 0
-                                        self._emit_state("listening")
-                                        _play_wake_chime()
-                                        if self.on_wake is not None:
-                                            self.on_wake()
-                            elif self.always_listen:
-                                self._emit_state("idle")
+                                    matched, cmd = self._matches_wake_phrase(text)
+                                    logger.info("Heard (wake=%s): %r -> cmd=%r", matched, text, cmd)
+                                    if matched:
+                                        if cmd:
+                                            self._dispatch(cmd)
+                                        else:
+                                            capturing_command = True
+                                            capture_idle_frames = 0
+                                            self._emit_state("listening")
+                                            _play_wake_chime()
+                                            if self.on_wake is not None:
+                                                self.on_wake()
+                                elif self.always_listen:
+                                    self._emit_state("idle")
                 if self._restart_stream_event.is_set() and not self._stop_event.is_set():
                     continue
                 break
             except Exception as exc:
+                if self._device_index is not None:
+                    logger.warning("Mic device %r failed (%s); falling back to system default.", self.input_device, exc)
+                    self.input_device = ""
+                    self._device_index = None
+                    continue
                 logger.exception("VoiceListener audio stream failed: %s", exc)
                 self._emit_level(0.0)
                 self._emit_state("idle")

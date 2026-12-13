@@ -671,6 +671,17 @@ def set_windows_setting(setting: str, value: str) -> str:
     return f"Unsupported Windows setting '{setting}'. Supported: resolution, dark_mode, light_mode, bluetooth, wifi, power_plan, taskbar_autohide, volume, brightness, mute."
 
 
+def _audio_device_openable(sd_mod: Any, idx: int, is_input: bool) -> bool:
+    try:
+        if is_input and hasattr(sd_mod, "check_input_settings"):
+            sd_mod.check_input_settings(device=idx, samplerate=16000, channels=1)
+        elif (not is_input) and hasattr(sd_mod, "check_output_settings"):
+            sd_mod.check_output_settings(device=idx, channels=1)
+        return True
+    except Exception:
+        return False
+
+
 def list_audio_devices() -> dict[str, Any]:
     """List available microphone input and speaker output devices plus active Ultron selections.
 
@@ -683,14 +694,17 @@ def list_audio_devices() -> dict[str, Any]:
     inputs: list[str] = []
     outputs: list[str] = []
     try:
-        for dev in sd.query_devices():
+        for idx, dev in enumerate(sd.query_devices()):
             name = str(dev.get("name", "")).strip()
             if not name:
                 continue
+            dev_idx = int(dev.get("index", idx))
             if int(dev.get("max_input_channels", 0)) > 0 and name not in inputs:
-                inputs.append(name)
+                if _audio_device_openable(sd, dev_idx, True):
+                    inputs.append(name)
             if int(dev.get("max_output_channels", 0)) > 0 and name not in outputs:
-                outputs.append(name)
+                if _audio_device_openable(sd, dev_idx, False):
+                    outputs.append(name)
     except Exception as exc:
         return {"error": f"Failed to query audio devices: {exc}"}
 
@@ -725,13 +739,14 @@ def select_audio_device(device_type: str, device_name: str) -> str:
     if target.lower() not in {"", "default", "system default"}:
         devices = sd.query_devices()
         matches: list[str] = []
-        for dev in devices:
+        for idx, dev in enumerate(devices):
             ch = int(dev.get("max_input_channels" if is_input else "max_output_channels", 0))
             name = str(dev.get("name", "")).strip()
-            if ch > 0 and target.lower() in name.lower():
+            dev_idx = int(dev.get("index", idx))
+            if ch > 0 and target.lower() in name.lower() and _audio_device_openable(sd, dev_idx, is_input):
                 matches.append(name)
         if not matches:
-            return f"No {'microphone' if is_input else 'speaker'} found matching '{device_name}'."
+            return f"No working {'microphone' if is_input else 'speaker'} found matching '{device_name}'."
         resolved = matches[0]
 
     settings = load_settings()
