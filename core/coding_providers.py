@@ -237,21 +237,26 @@ class GeminiCodeProvider:
             max_output_tokens=8192,
             thinking_config=types.ThinkingConfig(thinking_level="MEDIUM"),
         )
-        base_models = [self.model]
-        for alt in ("gemini-3.5-flash", "gemini-3.5-flash-lite"):
-            if alt not in base_models:
-                base_models.append(alt)
-        candidates = base_models + base_models
+        base_models: list[str] = []
+        for cand in (self.model, "gemini-3.5-flash-lite", "gemini-3.5-flash"):
+            if cand and cand not in base_models:
+                base_models.append(cand)
         tool_map = {fn.__name__: fn for fn in tools}
         ledger = TurnExecutionLedger(max_steps=max_calls)
         self.last_coding_trace = []
+        exhausted_daily: set[str] = set()
 
         last_exc: Exception | None = None
-        for idx, model_name in enumerate(candidates):
+        max_attempts = max(4, len(base_models) * 3)
+        for idx in range(max_attempts):
             if ledger.remaining_rounds() <= 0:
                 break
+            available = [m for m in base_models if m not in exhausted_daily]
+            if not available:
+                break
+            model_name = available[idx % len(available)]
             try:
-                if idx > 0:
+                if idx > 0 and ledger.has_prior_activity:
                     ledger.begin_fallback_pass()
                 outbound = (
                     ledger.build_resume_prompt(user_prompt)
@@ -286,6 +291,10 @@ class GeminiCodeProvider:
                 self.last_coding_trace = ledger.snapshot_trace()
                 last_exc = exc
                 err_txt = str(exc).upper()
+                if "429" in err_txt and any(
+                    marker in err_txt for marker in ("PER DAY", "PERDAY", "GENERATEREQUESTSPERDAY", "LIMIT: 20")
+                ):
+                    exhausted_daily.add(model_name)
                 transient = any(
                     marker in err_txt
                     for marker in (
@@ -294,8 +303,9 @@ class GeminiCodeProvider:
                         "404", "NOT_FOUND",
                     )
                 )
-                if transient and idx < len(candidates) - 1:
-                    time.sleep(1.2 if idx < len(base_models) else 2.2)
+                remaining_available = [m for m in base_models if m not in exhausted_daily]
+                if transient and remaining_available and idx < max_attempts - 1:
+                    time.sleep(1.0 if idx < 2 else 2.0)
                     continue
                 break
         assert last_exc is not None

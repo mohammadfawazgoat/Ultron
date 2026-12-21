@@ -5,7 +5,27 @@ from __future__ import annotations
 import shutil
 from pathlib import Path
 
+from core.paths import get_source_repo_dir
 from core.safety import RiskLevel, get_safety_gate
+
+
+def _blocked_live_repo_path(target: Path) -> str | None:
+    repo = get_source_repo_dir()
+    if repo is None:
+        return None
+    try:
+        rel = target.resolve().relative_to(repo.resolve()).as_posix()
+    except ValueError:
+        return None
+    parts = Path(rel).parts
+    protected_roots = {"core", "tools", "voice", "tests", "ui", "themes", "scripts", ".git"}
+    protected_files = {"main.py", "ultron.spec", "requirements.txt", "installer.iss", "gemini.md"}
+    if (parts and parts[0].lower() in protected_roots) or rel.lower() in protected_files:
+        return (
+            f"Error: Direct file_ops mutations to Ultron source path '{rel}' are blocked to preserve "
+            "isolated Git worktree safety. Use engineer_capability() or self_modify_feature() instead."
+        )
+    return None
 
 
 def _resolve_path(raw_path: str) -> Path:
@@ -104,6 +124,9 @@ def write_text_file(file_path: str, content: str, overwrite: bool = False) -> st
         Confirmation message or cancellation/error notice.
     """
     target = _resolve_path(file_path)
+    blocked = _blocked_live_repo_path(target)
+    if blocked:
+        return blocked
     if target.exists():
         if not overwrite:
             return (
@@ -156,6 +179,9 @@ def move_or_rename_file(
         return f"Source path does not exist: {src}"
 
     final_dst = dst / src.name if dst.is_dir() else dst
+    blocked = _blocked_live_repo_path(src) or _blocked_live_repo_path(final_dst)
+    if blocked:
+        return blocked
     if final_dst.exists():
         if not overwrite:
             return f"Destination already exists at {final_dst}. Set overwrite=True to replace."
@@ -183,6 +209,9 @@ def delete_file_or_folder(target_path: str) -> str:
         Deletion confirmation or cancellation/error notice.
     """
     target = _resolve_path(target_path)
+    blocked = _blocked_live_repo_path(target)
+    if blocked:
+        return blocked
     if not target.exists():
         return f"Target does not exist: {target}"
 

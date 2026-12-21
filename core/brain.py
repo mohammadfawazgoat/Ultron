@@ -92,7 +92,8 @@ Self-Development & Software Engineering Boundary (UI FROZEN):
 - Never say your code is permanently written.
 - Distinguish carefully between: (a) reusing an existing healthy capability, (b) repairing a broken implementation, (c) modifying existing core/tool source files, and (d) building a new capability or multi-file feature. Call `analyze_engineering_request(request)` first — do NOT write redundant code when a healthy capability already solves the problem!
 - When coding/modifications are needed, research missing technical facts via Phase 2 (`detect_knowledge_gaps`, `research_technology`, `get_learned_knowledge`, `get_implementation_spec`) and then run `engineer_capability(request)` (or `self_modify_feature`) inside an isolated Git worktree.
-- Candidate changes stay isolated until confirmation-gated `promote_self_change(change_id)` is approved by the user — NEVER claim an unpromoted candidate is already a live integrated capability!
+- NEVER fall back to `write_text_file`, `run_python_script`, or `run_shell_command` to write or modify Ultron's own `core/`, `tools/`, `voice/`, or `tests/` source files directly!
+- Candidate changes stay isolated until confirmation-gated `promote_self_change(change_id)` is approved by the user — NEVER claim an unpromoted or failed candidate is already a live integrated capability!
 - NEVER modify the frozen UI (QML, shaders, themes), SafetyGate controls, protected files, or bypass safety confirmations."""
 
 LAST_TOOL_LOAD_ERRORS: dict[str, str] = {}

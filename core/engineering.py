@@ -298,21 +298,51 @@ def analyze_engineering_request(request: str, memory: MemoryStore | None = None)
     wants_build = bool(_BUILD_RE.search(cleaned))
     wants_multi = bool(_MULTIFILE_RE.search(cleaned))
 
-    # Filter out meta self-development tools and score actual domain capability matches
+    # Filter out meta self-development tools and generic spec glue words when scoring domain capability matches
+    generic_spec_words = {
+        "function", "method", "class", "module", "dict", "list", "str", "int", "bool",
+        "float", "json", "http", "https", "url", "api", "unit", "test", "tests",
+        "error", "errors", "robust", "robustly", "handle", "handles", "handling",
+        "extract", "extracts", "return", "returns", "accept", "accepts", "query",
+        "queries", "retrieving", "retrieve", "retrieves", "information", "details",
+        "new", "capability", "utility", "tool", "tools", "using", "py", "module",
+        "includes", "create", "build", "httpx", "requests",
+    }
+    domain_terms = [t for t in terms if t not in generic_spec_words] or terms
+    explicit_target_match = re.search(r"\b(?:tools|core|voice)/([A-Za-z0-9_]+)\.py\b", cleaned)
+    explicit_target_stem = explicit_target_match.group(1).lower() if explicit_target_match else ""
     scored_domain_caps: list[tuple[int, int, dict[str, Any]]] = []
     for c in matched_caps:
         mod = str(c.get("module", ""))
-        if any(meta in mod for meta in ("self_engineer", "tech_learning", "capability_catalog", "task_management", "improvement_scanner", "dev_changelog")):
+        if any(
+            meta in mod
+            for meta in (
+                "self_engineer",
+                "tech_learning",
+                "capability_catalog",
+                "task_management",
+                "improvement_scanner",
+                "dev_changelog",
+                "agent_orchestrator",
+            )
+        ):
             continue
         id_name = f"{c.get('name', '')} {c.get('module', '')}".lower()
         hay = f"{id_name} {c.get('description', '')}".lower()
-        name_hits = sum(1 for t in terms if t in id_name)
-        total_hits = sum(1 for t in terms if t in hay)
-        if total_hits >= 2 or (len(terms) == 1 and total_hits == 1):
+        name_hits = sum(1 for t in domain_terms if t in id_name)
+        total_hits = sum(1 for t in domain_terms if t in hay)
+        if total_hits >= 2 or (len(domain_terms) == 1 and total_hits == 1):
             scored_domain_caps.append((name_hits, total_hits, c))
     scored_domain_caps.sort(key=lambda pair: (-pair[0], -pair[1]))
     domain_caps = [c for _, _, c in scored_domain_caps]
-    strong_name_match = bool(scored_domain_caps and (scored_domain_caps[0][0] >= 2 or (len(terms) == 1 and scored_domain_caps[0][0] == 1)))
+    target_already_exists = bool(
+        explicit_target_stem and any(explicit_target_stem in str(c.get("module", "")).lower() for c in domain_caps)
+    )
+    strong_name_match = bool(
+        scored_domain_caps
+        and (scored_domain_caps[0][0] >= 2 or (len(domain_terms) == 1 and scored_domain_caps[0][0] == 1))
+        and (not explicit_target_stem or target_already_exists)
+    )
 
     editable_targets = [
         p
@@ -921,15 +951,17 @@ def _run_autonomous_engineering_impl(
 
         coding_system = (
             "You are Ultron's autonomous Phase 3 software engineer working inside an isolated Git worktree.\n"
-            "You MUST read relevant files completely before editing, understand module dependents (`wt_inspect_module`), "
-            "consult Phase 2 research (`wt_get_research_context`), write real runnable tests, verify actual behavior, "
-            "and fix every failure iteratively.\n"
+            "WORKFLOW EFFICIENCY & CORRECTNESS:\n"
+            "- If modifying or repairing existing files: inspect them via `wt_read_file` and `wt_inspect_module` first, "
+            "then edit surgically with `wt_edit_file` / `wt_apply_multi_patch`.\n"
+            "- If creating a BRAND NEW capability in `tools/<name>.py`: do NOT waste calls reading unrelated modules! "
+            "Immediately write `tools/<name>.py` and `tests/test_<name>.py` via `wt_write_module`, then verify via `wt_validate_and_test('tests/test_<name>.py')`.\n"
+            "- Prefer Python stdlib (`urllib.request`, `urllib.error`, `json`, `re`, `io`) or already-installed `.venv` packages (`requests`, `pypdf`, `docx`) rather than uninstalled libraries (e.g., avoid `httpx` unless installed via `wt_install_package`).\n"
             "HARD RULES:\n"
             "- Never modify UI/QML/shaders/themes or `[PROTECTED]` files.\n"
             "- Every public function in `tools/*.py` MUST have complete type hints and Google-style docstrings.\n"
-            "- For NEW `tools/*.py`: no `os`/`sys`/`pathlib`/`subprocess`/`shutil`/`tempfile` imports and no runtime top-level calls "
-            "(literal constants and `try: import ...` only).\n"
-            "- Always run `wt_validate_and_test` on your new/targeted test first, fix tracebacks, and confirm tests pass."
+            "- For NEW `tools/*.py`: NEVER import `os`, `sys`, `pathlib`, `subprocess`, `shutil`, or `tempfile`, NEVER call builtin `open()`, and place zero runtime calls at module top level (literal constants and `try: import ...` only).\n"
+            "- Use `unittest` in `tests/test_<name>.py` (standard library `unittest.TestCase`, zero external test runners needed) and run `wt_validate_and_test` until passed."
         )
         user_prompt = (
             f"ENGINEERING REQUEST:\n{request}\n\n"
