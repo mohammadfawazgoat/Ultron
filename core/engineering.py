@@ -283,7 +283,7 @@ def analyze_engineering_request(request: str, memory: MemoryStore | None = None)
 
     from core.brain import LAST_TOOL_LOAD_ERRORS
 
-    caps = get_live_capabilities(query="", include_retired=False, refresh=False)
+    caps = get_live_capabilities(query="", include_retired=False, refresh=True)
     idx = get_codebase_index(inspect_root)
     idx.refresh()
     health = idx.audit_health(load_errors=LAST_TOOL_LOAD_ERRORS)
