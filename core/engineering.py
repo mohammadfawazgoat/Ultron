@@ -1003,10 +1003,8 @@ def _run_autonomous_engineering_impl(
                 missing = _scan_missing_packages(workspace, validation.get("changed_files", []))
                 if missing:
                     _ensure_packages(missing)
-                target_to_run = ""
-                # Run newly created/targeted tests fast first if available on repair rounds
-                if not verify_full_suite and dev_run["tests_created"]:
-                    target_to_run = dev_run["tests_created"][0]
+                # Always verify newly created targeted tests fast first before full suite
+                target_to_run = dev_run["tests_created"][0] if dev_run["tests_created"] else ""
                 test_result = store.run_tests(change_id, gate, test_target=target_to_run)
                 parsed = parse_unittest_failures(str(test_result.get("output") or ""))
                 dev_run["tests_passed"] = parsed["passed_tests"]
