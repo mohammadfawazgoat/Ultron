@@ -1047,8 +1047,12 @@ class UltronBrain:
                     or "TIMED OUT" in err_str.upper()
                     or self._is_quota_error(exc)
                 ):
-                    retry_models = [m for m in FALLBACK_MODELS if m != self.model_name] + list(FALLBACK_MODELS)
+                    exhausted_daily: set[str] = set()
+                    base_candidates = [m for m in FALLBACK_MODELS if m != self.model_name] + list(FALLBACK_MODELS)
+                    retry_models = base_candidates + [self.model_name]
                     for alt_idx, alt_model in enumerate(retry_models):
+                        if alt_model in exhausted_daily:
+                            continue
                         if ledger.remaining_rounds() <= 0:
                             logger.warning(
                                 "Reached %d-step turn ceiling before fallback model %s",
@@ -1087,6 +1091,11 @@ class UltronBrain:
                             break
                         except Exception as alt_exc:
                             last_error = alt_exc
+                            alt_upper = str(alt_exc).upper()
+                            if "429" in alt_upper and any(
+                                k in alt_upper for k in ("PER DAY", "PERDAY", "GENERATEREQUESTSPERDAY", "LIMIT: 20")
+                            ):
+                                exhausted_daily.add(alt_model)
                             continue
 
             self.last_execution_trace = ledger.snapshot_trace()
