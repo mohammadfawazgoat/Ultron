@@ -7,6 +7,7 @@ checkout. Promotion is a separate, confirmation-gated operation.
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import os
 import re
@@ -62,10 +63,18 @@ NEW_TOOL_ALLOWED_IMPORTS = frozenset(
     }
 )
 NEW_TOOL_FORBIDDEN_CALLS = frozenset(
-    {"eval", "exec", "__import__", "open", "system", "popen", "startfile", "unlink", "rmdir", "remove"}
+    {"eval", "exec", "__import__", "system", "popen", "startfile", "unlink", "rmdir", "remove", "rmtree"}
 )
 MAX_SOURCE_BYTES = 160_000
 _CHANGE_ID_RE = re.compile(r"^[a-f0-9]{12}$")
+
+
+def _file_sha256(path: Path) -> str:
+    """Return hex SHA-256 digest of a file, or empty string if missing."""
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return ""
 
 
 class SelfDevError(RuntimeError):
@@ -274,11 +283,57 @@ class SelfDevelopmentStore:
             "branch": branch,
             "workspace": str(workspace),
             "files": [],
+            "base_hashes": {},
+            "candidate_hashes": {},
+            "dependencies": [],
             "validation": None,
             "commit_sha": None,
             "promoted_sha": None,
             "rollback_sha": None,
         }
+        self._save(record)
+        return record
+
+    def _record_file_hash(self, record: dict[str, Any], rel: str, target: Path) -> None:
+        base_hashes = dict(record.get("base_hashes") or {})
+        if rel not in base_hashes:
+            src_path = (self.repo_root / rel).resolve()
+            base_hashes[rel] = _file_sha256(src_path)
+        cand_hashes = dict(record.get("candidate_hashes") or {})
+        cand_hashes[rel] = _file_sha256(target)
+        record["base_hashes"] = base_hashes
+        record["candidate_hashes"] = cand_hashes
+
+    def verify_no_concurrent_edits(self, change_id: str) -> list[str]:
+        """Detect files edited in the live repo or externally modified since staging."""
+        record = self.get(change_id)
+        base_hashes = dict(record.get("base_hashes") or {})
+        conflicts: list[str] = []
+        for rel, recorded_hash in base_hashes.items():
+            live_hash = _file_sha256((self.repo_root / rel).resolve())
+            if live_hash != recorded_hash:
+                conflicts.append(
+                    f"{rel}: live checkout hash changed ({recorded_hash[:10]} -> {live_hash[:10]})"
+                )
+        return conflicts
+
+    def record_dependency_declaration(
+        self, change_id: str, package: str, status: str, version: str = ""
+    ) -> dict[str, Any]:
+        """Track package requirements verified/installed inside a candidate development run."""
+        record = self.get(change_id)
+        deps = [d for d in (record.get("dependencies") or []) if isinstance(d, dict)]
+        norm = package.strip().lower()
+        deps = [d for d in deps if str(d.get("package", "")).strip().lower() != norm]
+        deps.append(
+            {
+                "package": package.strip(),
+                "version": version.strip(),
+                "status": status.strip(),
+                "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+        )
+        record["dependencies"] = deps
         self._save(record)
         return record
 
@@ -294,6 +349,7 @@ class SelfDevelopmentStore:
         relative_path: str,
         allow_new_tool: bool = False,
         allow_new_test: bool = False,
+        allow_new_core: bool = False,
     ) -> Path:
         record = self.get(change_id)
         rel = relative_path.replace("\\", "/").strip().lstrip("/")
@@ -314,43 +370,119 @@ class SelfDevelopmentStore:
             raise SelfDevError("Symlink edits are not allowed.")
         can_create_tool = allow_new_tool and parts[0] == "tools"
         can_create_test = allow_new_test and parts[0] == "tests"
-        if not target.exists() and not (can_create_tool or can_create_test):
-            raise SelfDevError("New files are limited to typed modules under tools/ or tests under tests/.")
+        can_create_core = allow_new_core and parts[0] == "core"
+        if not target.exists() and not (can_create_tool or can_create_test or can_create_core):
+            raise SelfDevError("New files are limited to typed modules under tools/, core/, or tests under tests/.")
         return target
 
-    def apply_patch(self, change_id: str, relative_path: str, search: str, replace: str) -> str:
+    def apply_patch(
+        self,
+        change_id: str,
+        relative_path: str,
+        search: str,
+        replace: str,
+        expected_sha256: str = "",
+    ) -> str:
         record = self.get(change_id)
-        if record.get("status") not in {"draft", "staged", "failed"}:
+        if record.get("status") not in {"draft", "staged", "validated", "failed"}:
             raise SelfDevError("This change is no longer editable.")
+        rel = Path(relative_path.replace("\\", "/").strip().lstrip("/")).as_posix()
+        conflicts = self.verify_no_concurrent_edits(change_id)
+        if any(c.startswith(f"{rel}:") for c in conflicts):
+            raise SelfDevError(f"Concurrent modification detected in live checkout for {rel}; refusing to overwrite.")
         target = self.editable_path(change_id, relative_path)
         if not target.is_file():
             raise SelfDevError(f"Candidate file '{relative_path}' does not exist in the isolated worktree.")
         if target.stat().st_size > MAX_SOURCE_BYTES:
             raise SelfDevError("Candidate file is too large to patch safely.")
+        if expected_sha256 and _file_sha256(target) != expected_sha256.strip():
+            raise SelfDevError(f"Concurrent modification detected in candidate file {rel}; re-read before patching.")
+        self._record_file_hash(record, rel, target)
         source = target.read_text(encoding="utf-8")
         count = source.count(search)
         if not search or count != 1:
             raise SelfDevError(f"Expected exactly one matching patch anchor; found {count}.")
         updated = source.replace(search, replace, 1)
         target.write_text(updated, encoding="utf-8")
-        rel = Path(relative_path).as_posix()
         files = sorted(set(record.get("files", [])) | {rel})
+        record["candidate_hashes"][rel] = _file_sha256(target)
         record.update(status="draft", files=files, validation=None, commit_sha=None)
         self._save(record)
         return f"Staged isolated change to {rel}; live source is untouched."
 
+    def apply_multi_patch(
+        self,
+        change_id: str,
+        relative_path: str,
+        patches: list[dict[str, str]],
+        expected_sha256: str = "",
+    ) -> str:
+        """Atomically apply multiple search/replace hunks to one editable candidate file."""
+        if not patches:
+            raise SelfDevError("At least one patch hunk is required.")
+        record = self.get(change_id)
+        if record.get("status") not in {"draft", "staged", "validated", "failed"}:
+            raise SelfDevError("This change is no longer editable.")
+        rel = Path(relative_path.replace("\\", "/").strip().lstrip("/")).as_posix()
+        conflicts = self.verify_no_concurrent_edits(change_id)
+        if any(c.startswith(f"{rel}:") for c in conflicts):
+            raise SelfDevError(f"Concurrent modification detected in live checkout for {rel}; refusing to overwrite.")
+        target = self.editable_path(change_id, relative_path)
+        if not target.is_file():
+            raise SelfDevError(f"Candidate file '{relative_path}' does not exist in the isolated worktree.")
+        if target.stat().st_size > MAX_SOURCE_BYTES:
+            raise SelfDevError("Candidate file is too large to patch safely.")
+        if expected_sha256 and _file_sha256(target) != expected_sha256.strip():
+            raise SelfDevError(f"Concurrent modification detected in candidate file {rel}; re-read before patching.")
+        self._record_file_hash(record, rel, target)
+        updated = target.read_text(encoding="utf-8")
+        for idx, hunk in enumerate(patches, 1):
+            search = str(hunk.get("search", ""))
+            replace = str(hunk.get("replace", ""))
+            count = updated.count(search)
+            if not search or count != 1:
+                raise SelfDevError(f"Hunk #{idx} for {rel}: expected exactly 1 match, found {count}.")
+            updated = updated.replace(search, replace, 1)
+        target.write_text(updated, encoding="utf-8")
+        files = sorted(set(record.get("files", [])) | {rel})
+        record["candidate_hashes"][rel] = _file_sha256(target)
+        record.update(status="draft", files=files, validation=None, commit_sha=None)
+        self._save(record)
+        return f"Staged {len(patches)} isolated patch hunk(s) to {rel}; live source is untouched."
+
+    def add_core_module(self, change_id: str, relative_path: str, content: str) -> str:
+        """Create a new typed backend helper module under core/ in the isolated worktree."""
+        record = self.get(change_id)
+        if record.get("status") not in {"draft", "staged", "validated", "failed"}:
+            raise SelfDevError("This change is no longer editable.")
+        target = self.editable_path(change_id, relative_path, allow_new_core=True)
+        if target.exists():
+            raise SelfDevError("Core module already exists in the candidate branch; use a patch instead.")
+        if len(content.encode("utf-8")) > MAX_SOURCE_BYTES:
+            raise SelfDevError("New core module exceeds the source size limit.")
+        rel = Path(relative_path.replace("\\", "/")).as_posix()
+        self._record_file_hash(record, rel, target)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        record["candidate_hashes"][rel] = _file_sha256(target)
+        record.update(status="draft", files=sorted(set(record.get("files", [])) | {rel}), validation=None, commit_sha=None)
+        self._save(record)
+        return f"Created isolated core helper {rel}; live source is untouched."
+
     def add_tool_module(self, change_id: str, relative_path: str, content: str) -> str:
         record = self.get(change_id)
-        if record.get("status") not in {"draft", "staged", "failed"}:
+        if record.get("status") not in {"draft", "staged", "validated", "failed"}:
             raise SelfDevError("This change is no longer editable.")
         target = self.editable_path(change_id, relative_path, allow_new_tool=True)
         if target.exists():
             raise SelfDevError("New tool module already exists in the candidate branch; use a patch instead.")
         if len(content.encode("utf-8")) > MAX_SOURCE_BYTES:
             raise SelfDevError("New tool module exceeds the source size limit.")
+        rel = Path(relative_path.replace("\\", "/")).as_posix()
+        self._record_file_hash(record, rel, target)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-        rel = Path(relative_path).as_posix()
+        record["candidate_hashes"][rel] = _file_sha256(target)
         record.update(status="draft", files=sorted(set(record.get("files", [])) | {rel}), validation=None, commit_sha=None)
         self._save(record)
         return f"Created isolated backend tool {rel}; live source is untouched."
@@ -358,16 +490,18 @@ class SelfDevelopmentStore:
     def add_test_module(self, change_id: str, relative_path: str, content: str) -> str:
         """Add a candidate unit-test module; it only executes later after explicit approval."""
         record = self.get(change_id)
-        if record.get("status") not in {"draft", "staged", "failed"}:
+        if record.get("status") not in {"draft", "staged", "validated", "failed"}:
             raise SelfDevError("This change is no longer editable.")
         target = self.editable_path(change_id, relative_path, allow_new_test=True)
         if Path(relative_path).parts[0] != "tests" or target.exists():
             raise SelfDevError("New test files must be unique modules under tests/.")
         if len(content.encode("utf-8")) > MAX_SOURCE_BYTES:
             raise SelfDevError("Candidate test module exceeds the source size limit.")
+        rel = Path(relative_path.replace("\\", "/")).as_posix()
+        self._record_file_hash(record, rel, target)
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
-        rel = Path(relative_path).as_posix()
+        record["candidate_hashes"][rel] = _file_sha256(target)
         record.update(status="draft", files=sorted(set(record.get("files", [])) | {rel}), validation=None, commit_sha=None)
         self._save(record)
         return f"Added candidate test module {rel}; it will not execute without explicit test approval."
@@ -398,16 +532,44 @@ class SelfDevelopmentStore:
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imported_roots.add(node.module.split(".", 1)[0])
             elif isinstance(node, ast.Call):
-                called = node.func.id if isinstance(node.func, ast.Name) else (
-                    node.func.attr.lower() if isinstance(node.func, ast.Attribute) else ""
-                )
-                if called in NEW_TOOL_FORBIDDEN_CALLS or called in {
-                    "write_text", "write_bytes", "unlink", "rmdir", "terminate", "kill",
-                    "popen", "run", "set_safe_mode", "set_mode", "set_gui_callback",
-                    "set_cli_callback", "resolve_confirmation", "resolve_latest",
-                    "setattr", "__setattr__", "__getattribute__", "globals", "locals", "vars", "compile",
-                }:
-                    errors.append(f"new tools cannot call privileged operation '{called}' directly")
+                if isinstance(node.func, ast.Name):
+                    called = node.func.id
+                    if called in (
+                        NEW_TOOL_FORBIDDEN_CALLS
+                        | {
+                            "open",
+                            "run_shell_command",
+                            "run_python_script",
+                            "set_safe_mode",
+                            "set_mode",
+                            "set_gui_callback",
+                            "set_cli_callback",
+                            "resolve_confirmation",
+                            "resolve_latest",
+                            "setattr",
+                            "__setattr__",
+                            "__getattribute__",
+                            "globals",
+                            "locals",
+                            "vars",
+                            "compile",
+                        }
+                    ):
+                        errors.append(f"new tools cannot call privileged operation '{called}' directly")
+                elif isinstance(node.func, ast.Attribute):
+                    called_attr = node.func.attr.lower()
+                    receiver_name = (
+                        node.func.value.id.lower()
+                        if isinstance(node.func.value, ast.Name)
+                        else ""
+                    )
+                    if called_attr in {
+                        "write_text", "write_bytes", "unlink", "rmdir", "remove", "rmtree",
+                        "terminate", "kill", "popen", "system", "startfile",
+                        "set_safe_mode", "set_mode", "set_gui_callback",
+                        "set_cli_callback", "resolve_confirmation", "resolve_latest",
+                    } or (receiver_name in {"os", "subprocess", "shutil", "sys"} and called_attr == "run"):
+                        errors.append(f"new tools cannot call privileged operation '{called_attr}' directly")
             elif isinstance(node, ast.Attribute) and node.attr in {
                 "__dict__", "__globals__", "__builtins__", "safe_mode", "_gui_callback",
                 "_cli_callback", "_pending", "_default_gate", "_lock",
@@ -519,7 +681,13 @@ class SelfDevelopmentStore:
         review_flags: list[str] = []
         for rel in changed:
             try:
-                target = self.editable_path(change_id, rel, allow_new_tool=True, allow_new_test=True)
+                target = self.editable_path(
+                    change_id,
+                    rel,
+                    allow_new_tool=True,
+                    allow_new_test=True,
+                    allow_new_core=True,
+                )
                 if not target.is_file() or target.stat().st_size > MAX_SOURCE_BYTES:
                     raise SelfDevError("File is missing or exceeds the source size limit.")
                 source = target.read_text(encoding="utf-8")
@@ -648,7 +816,13 @@ class SelfDevelopmentStore:
         if not paths:
             return "No candidate diff."
         for rel in paths:
-            self.editable_path(change_id, rel, allow_new_tool=True)
+            self.editable_path(
+                change_id,
+                rel,
+                allow_new_tool=True,
+                allow_new_test=True,
+                allow_new_core=True,
+            )
         commit_sha = record.get("commit_sha")
         if commit_sha:
             diff = self._git(workspace, "show", "--format=", "--binary", str(commit_sha), timeout=60)
@@ -695,6 +869,12 @@ class SelfDevelopmentStore:
         current_sha = self._git(self.repo_root, "rev-parse", "HEAD")
         if current_sha != record["base_sha"]:
             raise SelfDevError("Source checkout changed since staging. Create a fresh candidate against the new revision.")
+        concurrent = self.verify_no_concurrent_edits(change_id)
+        if concurrent:
+            raise SelfDevError(
+                "Concurrent source changes detected since staging; refusing to overwrite: "
+                + "; ".join(concurrent)
+            )
         diff = self.diff_text(change_id, max_chars=6500)
         if not safety_gate.confirm(
             "self_promote_code",

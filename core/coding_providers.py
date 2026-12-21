@@ -9,12 +9,30 @@ from __future__ import annotations
 import inspect
 import json
 import time
+from pathlib import Path
 from typing import Any, Callable, Protocol
 from urllib.error import URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+from core.execution_ledger import TurnExecutionLedger
 from core.paths import get_api_key, load_settings
+
+
+def _json_safe(value: Any, *, depth: int = 0) -> Any:
+    if depth > 6:
+        return str(value)[:500]
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, bytes):
+        return f"<bytes:{len(value)}>"
+    if isinstance(value, dict):
+        return {str(k): _json_safe(v, depth=depth + 1) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_json_safe(item, depth=depth + 1) for item in value]
+    return str(value)
 
 OLLAMA_API = "http://127.0.0.1:11434/api/chat"
 OLLAMA_TAGS_API = "http://127.0.0.1:11434/api/tags"
@@ -59,9 +77,10 @@ class GeminiCodeProvider:
 
         self.client = genai.Client(
             api_key=api_key,
-            http_options=types.HttpOptions(timeout=25000),
+            http_options=types.HttpOptions(timeout=60000),
         )
         self.model = str(load_settings().get("coding_gemini_model", "gemini-3.5-flash-lite"))
+        self.last_coding_trace: list[dict[str, Any]] = []
 
     def generate(self, prompt: str, temperature: float = 0.1, max_tokens: int = 4096) -> str:
         from google.genai import types
@@ -113,6 +132,92 @@ class GeminiCodeProvider:
             raise CodeProviderError("Gemini returned an empty code-generation response.")
         return text
 
+    def _execute_coding_tool(
+        self,
+        tool_map: dict[str, Callable[..., Any]],
+        name: str,
+        args: dict[str, Any],
+        step_idx: int,
+        ledger: TurnExecutionLedger,
+    ) -> dict[str, Any]:
+        fn = tool_map.get(name)
+        mod_name = getattr(fn, "__module__", "unknown") if fn is not None else "unregistered"
+        safe_args = _json_safe(args)
+        if fn is None:
+            return ledger.record_synthetic(
+                step=step_idx,
+                tool=name,
+                module=mod_name,
+                args=safe_args,
+                status="error",
+                output=None,
+                error=f"Unknown coding tool '{name}'.",
+            )
+
+        decision, prior = ledger.preflight_lookup(name, safe_args)
+        if decision == "reuse" and prior is not None:
+            return ledger.record_synthetic(
+                step=step_idx,
+                tool=name,
+                module=mod_name,
+                args=safe_args,
+                status="success",
+                output=prior.output,
+                error="",
+                extra_context={"reused_from_ledger": True, "original_call_id": prior.call_id},
+            )
+        if decision == "block_uncertain":
+            return ledger.record_synthetic(
+                step=step_idx,
+                tool=name,
+                module=mod_name,
+                args=safe_args,
+                status="blocked",
+                output=None,
+                error="Prior invocation interrupted; inspect state before repeating.",
+                extra_context={"uncertain_blocked": True},
+            )
+        if decision == "block_duplicate_failure":
+            return ledger.record_synthetic(
+                step=step_idx,
+                tool=name,
+                module=mod_name,
+                args=safe_args,
+                status="blocked",
+                output=None,
+                error=f"Blocked duplicate failing call to '{name}'; inspect prior error and change approach.",
+                extra_context={"duplicate_blocked": True},
+            )
+
+        started = time.perf_counter()
+        entry = ledger.begin_call(step=step_idx, tool=name, module=mod_name, args=safe_args)
+        status = "success"
+        error_msg = ""
+        normalized_output: Any = None
+        try:
+            raw_out = fn(**args)
+            normalized_output = _json_safe(raw_out)
+            if isinstance(raw_out, dict) and raw_out.get("error"):
+                status = "error"
+                error_msg = str(raw_out.get("error"))
+            elif isinstance(raw_out, dict) and str(raw_out.get("status", "")).lower() in {"denied", "failed"}:
+                status = "error"
+                error_msg = str(raw_out.get("output") or raw_out.get("message") or raw_out.get("status"))
+        except Exception as exc:
+            status = "error"
+            error_msg = f"{exc.__class__.__name__}: {exc}"
+        except BaseException as exc:
+            ledger.mark_interrupted(entry, reason=f"{exc.__class__.__name__}: {exc}")
+            raise
+        duration_ms = int(round((time.perf_counter() - started) * 1000))
+        return ledger.finalize_call(
+            entry,
+            status=status,
+            output=normalized_output,
+            error=error_msg,
+            duration_ms=duration_ms,
+        )
+
     def run_coding_session(
         self,
         system_prompt: str,
@@ -120,40 +225,74 @@ class GeminiCodeProvider:
         tools: list[Callable[..., Any]],
         max_remote_calls: int = 24,
     ) -> str:
-        """Run an iterative tool-enabled Gemini coding session inside an isolated worktree."""
+        """Run a ledger-backed iterative Gemini coding session inside an isolated worktree."""
         from google.genai import types
 
+        max_calls = max(6, min(32, int(max_remote_calls)))
         cfg = types.GenerateContentConfig(
             system_instruction=system_prompt,
             tools=tools,
-            automatic_function_calling=types.AutomaticFunctionCallingConfig(
-                disable=False,
-                maximum_remote_calls=max(6, min(32, int(max_remote_calls))),
-            ),
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
             temperature=0.1,
             max_output_tokens=8192,
-            thinking_config=types.ThinkingConfig(thinking_level="LOW"),
+            thinking_config=types.ThinkingConfig(thinking_level="MEDIUM"),
         )
         base_models = [self.model]
         for alt in ("gemini-3.5-flash", "gemini-3.5-flash-lite"):
             if alt not in base_models:
                 base_models.append(alt)
         candidates = base_models + base_models
+        tool_map = {fn.__name__: fn for fn in tools}
+        ledger = TurnExecutionLedger(max_steps=max_calls)
+        self.last_coding_trace = []
 
         last_exc: Exception | None = None
         for idx, model_name in enumerate(candidates):
+            if ledger.remaining_rounds() <= 0:
+                break
             try:
+                if idx > 0:
+                    ledger.begin_fallback_pass()
+                outbound = (
+                    ledger.build_resume_prompt(user_prompt)
+                    if ledger.has_prior_activity
+                    else user_prompt
+                )
                 chat = self.client.chats.create(model=model_name, config=cfg)
-                response = chat.send_message(user_prompt)
+                response = chat.send_message(outbound)
+                while ledger.remaining_rounds() > 0:
+                    calls = list(getattr(response, "function_calls", None) or [])
+                    if not calls:
+                        break
+                    step_idx = ledger.consume_round()
+                    parts: list[types.Part] = []
+                    for call in calls:
+                        name = str(getattr(call, "name", "") or "")
+                        raw_args = getattr(call, "args", None) or {}
+                        args = dict(raw_args) if isinstance(raw_args, dict) else {}
+                        envelope = self._execute_coding_tool(tool_map, name, args, step_idx, ledger)
+                        part_kwargs: dict[str, Any] = {"name": name, "response": envelope}
+                        call_id = getattr(call, "id", None)
+                        if call_id:
+                            part_kwargs["id"] = call_id
+                        parts.append(types.Part.from_function_response(**part_kwargs))
+                    response = chat.send_message(parts)
+
+                self.last_coding_trace = ledger.snapshot_trace()
                 self.model = model_name
                 text = (getattr(response, "text", None) or "").strip()
                 return text or "Coding session completed tool calls."
             except Exception as exc:
+                self.last_coding_trace = ledger.snapshot_trace()
                 last_exc = exc
                 err_txt = str(exc).upper()
                 transient = any(
                     marker in err_txt
-                    for marker in ("429", "503", "UNAVAILABLE", "RESOURCE_EXHAUSTED", "TIMEOUT", "TIMED OUT", "404", "NOT_FOUND")
+                    for marker in (
+                        "429", "503", "504", "500", "DEADLINE_EXCEEDED",
+                        "UNAVAILABLE", "RESOURCE_EXHAUSTED", "TIMEOUT", "TIMED OUT",
+                        "404", "NOT_FOUND",
+                    )
                 )
                 if transient and idx < len(candidates) - 1:
                     time.sleep(1.2 if idx < len(base_models) else 2.2)

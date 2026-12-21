@@ -88,8 +88,11 @@ Desktop, Web Research & Windows Controls:
 - Use `write_text_file`, `read_text_file`, `search_files` with verified user paths (such as `~/Desktop/...`).
 - Execute Windows settings, display resolution, and audio switching directly (`set_windows_setting`, `set_display_resolution`, `select_audio_device`).
 
-Self-Development Boundary (UI FROZEN):
-- Never say your code is permanently written. Backend self-development runs via `self_modify_feature` and confirmation-gated `promote_self_change` in isolated Git worktrees.
+Self-Development & Software Engineering Boundary (UI FROZEN):
+- Never say your code is permanently written.
+- Distinguish carefully between: (a) reusing an existing healthy capability, (b) repairing a broken implementation, (c) modifying existing core/tool source files, and (d) building a new capability or multi-file feature. Call `analyze_engineering_request(request)` first — do NOT write redundant code when a healthy capability already solves the problem!
+- When coding/modifications are needed, research missing technical facts via Phase 2 (`detect_knowledge_gaps`, `research_technology`, `get_learned_knowledge`, `get_implementation_spec`) and then run `engineer_capability(request)` (or `self_modify_feature`) inside an isolated Git worktree.
+- Candidate changes stay isolated until confirmation-gated `promote_self_change(change_id)` is approved by the user — NEVER claim an unpromoted candidate is already a live integrated capability!
 - NEVER modify the frozen UI (QML, shaders, themes), SafetyGate controls, protected files, or bypass safety confirmations."""
 
 LAST_TOOL_LOAD_ERRORS: dict[str, str] = {}
@@ -100,7 +103,7 @@ _ANALYTICAL_PROMPT_RE = re.compile(
     r"compare|verify|diagnose|error|debug|multi[- ]?step|plan|summary|summarize|detailed|desktop|"
     r"knowledge|self_modify|selfdev|orchestrat|learn|integrate|integration|automate|api|library|"
     r"framework|docs|documentation|spec|specification|investigate|failing|outdated|conflict|"
-    r"pypi|github|ocr|spotify|powerpoint|pptx|excel|remember)\b",
+    r"pypi|github|ocr|spotify|powerpoint|pptx|excel|remember|engineer|rewrite|refactor|utility|pdf)\b",
     re.IGNORECASE,
 )
 

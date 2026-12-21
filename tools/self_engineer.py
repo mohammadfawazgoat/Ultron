@@ -434,9 +434,16 @@ def _upsert_candidate_file(
     *,
     is_test: bool,
 ) -> str:
-    """Create a candidate tool/test module or cleanly overwrite an editable existing file in this candidate."""
+    """Create a candidate module or cleanly overwrite an editable existing file in this candidate."""
     rel = relative.replace("\\", "/").strip().lstrip("/")
-    target = store.editable_path(change_id, rel, allow_new_tool=not is_test, allow_new_test=is_test)
+    is_core = rel.startswith("core/")
+    target = store.editable_path(
+        change_id,
+        rel,
+        allow_new_tool=not is_test and not is_core,
+        allow_new_test=is_test,
+        allow_new_core=is_core,
+    )
     if target.is_file():
         old = target.read_text(encoding="utf-8")
         if old == content:
@@ -444,6 +451,8 @@ def _upsert_candidate_file(
         return store.apply_patch(change_id, rel, old, content)
     if is_test:
         return store.add_test_module(change_id, rel, content)
+    if is_core:
+        return store.add_core_module(change_id, rel, content)
     return store.add_tool_module(change_id, rel, content)
 
 
@@ -950,6 +959,109 @@ def discard_self_change(change_id: str) -> dict[str, Any]:
     if result.get("status") == "discarded":
         append_development_event("discard", f"Discarded self-change {change_id}.")
     return result
+
+
+def analyze_engineering_request(request: str) -> dict[str, Any]:
+    """Analyze whether a request reuses an existing capability, fixes a bug, modifies core code, or builds new code.
+
+    Inspects live capabilities, Phase 2 technical knowledge & implementation specs, codebase module
+    dependents, and load errors before starting code modifications.
+
+    Args:
+        request: Natural-language feature, fix, or improvement request.
+
+    Returns:
+        Structured engineering decision including strategy, target_modules, affected_dependents, and research gaps.
+    """
+    from core.engineering import analyze_engineering_request as _analyze
+
+    return _analyze(request)
+
+
+def engineer_capability(
+    request: str,
+    target_files: list[str] | None = None,
+    verify_full_suite: bool = True,
+    force_develop: bool = False,
+) -> dict[str, Any]:
+    """Run Ultron's full Phase 3 autonomous engineering loop inside an isolated Git worktree.
+
+    Automatically evaluates existing capabilities, retrieves/gathers Phase 2 technical research,
+    creates or modifies backend modules (`core/`, `tools/`, `tests/`), installs missing `.venv`
+    dependencies when authorized, generates tests, iteratively repairs failures, and commits a
+    verified candidate checkpoint ready for Phase 4 / operator promotion.
+
+    Args:
+        request: Natural-language specification of the capability, modification, or bug fix.
+        target_files: Optional list of candidate relative file paths to inspect/modify first.
+        verify_full_suite: If True, run the full repository regression suite after targeted tests pass.
+        force_develop: If True, stage a candidate change even if a related capability already exists.
+
+    Returns:
+        Structured Phase 3 engineering outcome including run_id, change_id, files_created,
+        files_modified, dependency_changes, tests_created, tests_passed, tests_failed,
+        candidate_checkpoint, and ready_for_integration.
+    """
+    from core.engineering import run_autonomous_engineering
+
+    return run_autonomous_engineering(
+        request,
+        target_files=target_files,
+        verify_full_suite=bool(verify_full_suite),
+        force_develop=bool(force_develop),
+    )
+
+
+def get_development_run(run_id: str) -> dict[str, Any]:
+    """Retrieve a persistent Phase 3 autonomous development run record across restarts.
+
+    Args:
+        run_id: Twelve-character hex development run ID returned by engineer_capability().
+
+    Returns:
+        Full persisted development ledger entry or an error dictionary if unknown.
+    """
+    from core.engineering import DevelopmentLedgerStore
+
+    store = DevelopmentLedgerStore()
+    try:
+        run = store.get_run(run_id)
+        return run if run is not None else {"error": f"Development run '{run_id}' was not found."}
+    finally:
+        store.close()
+
+
+def list_development_runs(limit: int = 15) -> list[dict[str, Any]]:
+    """List recent persistent Phase 3 development runs (surviving application restarts).
+
+    Args:
+        limit: Maximum number of runs to return (1-50).
+
+    Returns:
+        Newest development runs with strategy, status, created/modified files, and integration readiness.
+    """
+    from core.engineering import DevelopmentLedgerStore
+
+    store = DevelopmentLedgerStore()
+    try:
+        runs = store.list_runs(limit=max(1, min(50, int(limit))))
+        return [
+            {
+                "run_id": r.get("run_id"),
+                "change_id": r.get("change_id"),
+                "strategy": r.get("strategy"),
+                "status": r.get("status"),
+                "request": r.get("request"),
+                "files_created": r.get("files_created", []),
+                "files_modified": r.get("files_modified", []),
+                "tests_created": r.get("tests_created", []),
+                "ready_for_integration": bool(r.get("ready_for_integration", False)),
+                "updated_at": r.get("updated_at"),
+            }
+            for r in runs
+        ]
+    finally:
+        store.close()
 
 
 def rebuild_and_restart_self(restart_after: bool = False) -> str:
