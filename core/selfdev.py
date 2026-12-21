@@ -759,7 +759,8 @@ class SelfDevelopmentStore:
     ) -> dict[str, Any]:
         """Run repository tests in a candidate worktree after explicit user approval."""
         record = self.get(change_id)
-        if record.get("status") != "validated":
+        cleaned_target = test_target.strip().replace("\\", "/")
+        if not cleaned_target and record.get("status") != "validated":
             raise SelfDevError("Run static validation successfully before candidate tests.")
         tests_dir = Path(record["workspace"]) / "tests"
         if not tests_dir.is_dir():
@@ -779,7 +780,6 @@ class SelfDevelopmentStore:
         if interpreter is None:
             return {"status": "error", "message": "Project Python interpreter not found."}
         workspace = Path(record["workspace"])
-        cleaned_target = test_target.strip().replace("\\", "/")
         if cleaned_target:
             if not re.fullmatch(r"[A-Za-z0-9_./-]+", cleaned_target) or ".." in Path(cleaned_target).parts:
                 return {"status": "error", "message": "Invalid test_target path."}

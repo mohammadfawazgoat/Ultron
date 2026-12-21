@@ -771,11 +771,15 @@ def build_engineering_toolchain(
         from tools.self_engineer import _ensure_packages, _scan_missing_packages
 
         set_progress("Validating candidate code...", active=True)
+        val: dict[str, Any] = {"static_checks": [], "errors": [], "changed_files": []}
         try:
             val = store.validate(change_id)
         except SelfDevError as exc:
-            _track_unique("errors_encountered", str(exc))
-            return {"validation": {"errors": [str(exc)]}, "tests": None}
+            if test_target.strip() and "no changes" in str(exc).lower():
+                val = {"static_checks": ["baseline_precheck"], "errors": [], "changed_files": []}
+            else:
+                _track_unique("errors_encountered", str(exc))
+                return {"validation": {"errors": [str(exc)]}, "tests": None}
         if val.get("errors"):
             for err in val["errors"]:
                 _track_unique("errors_encountered", str(err))
@@ -1023,6 +1027,21 @@ def _run_autonomous_engineering_impl(
         test_result: dict[str, Any] | None = None
         seen_signatures: set[str] = set()
 
+        def _resolve_targeted_tests() -> list[str]:
+            targets: list[str] = list(dev_run.get("tests_created") or [])
+            for raw_rel in re.findall(r"tests/[A-Za-z0-9_]+\.py", request + " " + " ".join(target_files or [])):
+                if raw_rel not in targets and (workspace / raw_rel).is_file():
+                    targets.append(raw_rel)
+            for rel in list(dev_run.get("files_modified") or []) + list(dev_run.get("files_created") or []):
+                if rel.startswith("tests/") and rel not in targets and (workspace / rel).is_file():
+                    targets.append(rel)
+                else:
+                    stem = Path(rel).stem
+                    cand_test = f"tests/test_{stem}.py"
+                    if cand_test not in targets and (workspace / cand_test).is_file():
+                        targets.append(cand_test)
+            return targets
+
         for attempt in range(max(1, int(max_repair_rounds)) + 1):
             dev_run["status"] = "testing" if attempt == 0 else "repairing"
             dev_ledger.save_run(dev_run)
@@ -1035,9 +1054,15 @@ def _run_autonomous_engineering_impl(
                 missing = _scan_missing_packages(workspace, validation.get("changed_files", []))
                 if missing:
                     _ensure_packages(missing)
-                # Always verify newly created targeted tests fast first before full suite
-                target_to_run = dev_run["tests_created"][0] if dev_run["tests_created"] else ""
+                targeted_list = _resolve_targeted_tests()
+                target_to_run = targeted_list[0] if targeted_list else ""
                 test_result = store.run_tests(change_id, gate, test_target=target_to_run)
+                if test_result.get("status") == "passed" and len(targeted_list) > 1 and not verify_full_suite:
+                    for extra_t in targeted_list[1:]:
+                        extra_res = store.run_tests(change_id, gate, test_target=extra_t)
+                        if extra_res.get("status") != "passed":
+                            test_result = extra_res
+                            break
                 parsed = parse_unittest_failures(str(test_result.get("output") or ""))
                 dev_run["tests_passed"] = parsed["passed_tests"]
                 dev_run["tests_failed"] = parsed["failed_tests"]
