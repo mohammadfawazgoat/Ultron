@@ -3,15 +3,52 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+from datetime import datetime, timezone
 from typing import Any
 
 from core.codebase import CodebaseIndex, get_codebase_index
 from core.memory import MemoryStore
 
 VALID_CATEGORIES = frozenset(
-    {"index", "implementation", "discovery", "limitation", "error_pattern", "decision"}
+    {
+        "index",
+        "implementation",
+        "discovery",
+        "limitation",
+        "error_pattern",
+        "decision",
+        "tech_knowledge",
+        "impl_spec",
+    }
 )
+VALID_VERIFICATION_STATUSES = frozenset({"verified", "partial", "unverified", "conflicting"})
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _freshness_info(retrieved_at: str, ttl_days: int, verification_status: str) -> dict[str, Any]:
+    age_days = 0.0
+    is_stale = False
+    if retrieved_at:
+        try:
+            ts = datetime.fromisoformat(retrieved_at.replace("Z", "+00:00"))
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            age_days = max(0.0, (datetime.now(timezone.utc) - ts).total_seconds() / 86400.0)
+            is_stale = age_days > max(1, int(ttl_days))
+        except ValueError:
+            is_stale = True
+    needs_revalidation = is_stale or verification_status in {"unverified", "conflicting"}
+    return {
+        "age_days": round(age_days, 2),
+        "ttl_days": int(ttl_days),
+        "is_stale": is_stale,
+        "needs_revalidation": needs_revalidation,
+    }
 
 
 def _slug(text: str) -> str:
@@ -178,3 +215,212 @@ class ArchitectureKnowledgeStore:
                 scored.append((score, entry))
         scored.sort(key=lambda pair: (-pair[0], pair[1].get("updated_at", "")))
         return [item for _, item in scored[: max(1, min(30, int(limit)))]]
+
+    def save_technical_knowledge(
+        self,
+        topic: str,
+        payload: dict[str, Any],
+        *,
+        related_modules: list[str] | None = None,
+        ttl_days: int = 30,
+        source_fingerprint: str = "",
+    ) -> dict[str, Any]:
+        """Persist structured technical research knowledge with sources, verification status, and freshness TTL."""
+        cleaned_topic = topic.strip()
+        if not cleaned_topic:
+            return {"error": "Topic is required."}
+        ver_status = str(payload.get("verification_status", "partial")).strip().lower()
+        if ver_status not in VALID_VERIFICATION_STATUSES:
+            ver_status = "partial"
+
+        retrieved_at = str(payload.get("retrieved_at") or _utc_now())
+        record: dict[str, Any] = {
+            "topic": cleaned_topic,
+            "summary": str(payload.get("summary", "")).strip(),
+            "how_it_works": str(payload.get("how_it_works", "")).strip(),
+            "dependencies": list(payload.get("dependencies") or []),
+            "installation": str(payload.get("installation", "")).strip(),
+            "key_apis": list(payload.get("key_apis") or []),
+            "auth_requirements": str(payload.get("auth_requirements", "none")).strip(),
+            "io_formats": str(payload.get("io_formats", "")).strip(),
+            "config_requirements": str(payload.get("config_requirements", "")).strip(),
+            "examples": list(payload.get("examples") or []),
+            "error_conditions": list(payload.get("error_conditions") or []),
+            "version_compatibility": str(payload.get("version_compatibility", "")).strip(),
+            "security_and_limitations": str(payload.get("security_and_limitations", "")).strip(),
+            "ultron_integration": str(payload.get("ultron_integration", "")).strip(),
+            "sources": list(payload.get("sources") or []),
+            "conflicts_and_warnings": list(payload.get("conflicts_and_warnings") or []),
+            "unverified_notes": list(payload.get("unverified_notes") or []),
+            "verification_status": ver_status,
+            "retrieved_at": retrieved_at,
+            "ttl_days": max(1, min(365, int(ttl_days))),
+        }
+        key = f"tech:{_slug(cleaned_topic)}"
+        encoded = json.dumps(record, ensure_ascii=False)
+        self.memory.set_architecture_entry(
+            key=key,
+            category="tech_knowledge",
+            title=cleaned_topic,
+            content=encoded,
+            related_modules=related_modules or [],
+            source_fingerprint=source_fingerprint,
+        )
+        return self.get_technical_knowledge(cleaned_topic) or {"key": key, "status": "saved"}
+
+    def _hydrate_structured_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
+        raw_content = entry.get("content", "")
+        parsed: dict[str, Any] = {}
+        if isinstance(raw_content, str) and raw_content.strip().startswith("{"):
+            try:
+                loaded = json.loads(raw_content)
+                if isinstance(loaded, dict):
+                    parsed = loaded
+            except json.JSONDecodeError:
+                parsed = {}
+        out = dict(entry)
+        out["data"] = parsed
+        if parsed:
+            ver_status = str(parsed.get("verification_status", "unverified"))
+            retrieved_at = str(parsed.get("retrieved_at") or entry.get("updated_at") or "")
+            ttl = int(parsed.get("ttl_days") or 30)
+            fresh = _freshness_info(retrieved_at, ttl, ver_status)
+            out["verification_status"] = ver_status
+            out["retrieved_at"] = retrieved_at
+            out.update(fresh)
+        return out
+
+    def get_technical_knowledge(
+        self,
+        topic_or_key: str,
+        *,
+        include_stale: bool = True,
+    ) -> dict[str, Any] | None:
+        """Retrieve one structured technical knowledge record with freshness flags."""
+        cleaned = topic_or_key.strip()
+        if not cleaned:
+            return None
+        direct = self.memory.get_architecture_entry(cleaned if cleaned.startswith("tech:") else f"tech:{_slug(cleaned)}")
+        if direct is not None:
+            hydrated = self._hydrate_structured_entry(direct)
+            if include_stale or not hydrated.get("is_stale"):
+                return hydrated
+            return None
+        matches = self.list_technical_knowledge(query=cleaned, category="tech_knowledge", include_stale=include_stale, limit=1)
+        return matches[0] if matches else None
+
+    def save_implementation_spec(
+        self,
+        feature_name: str,
+        spec: dict[str, Any],
+        *,
+        related_modules: list[str] | None = None,
+        source_fingerprint: str = "",
+    ) -> dict[str, Any]:
+        """Persist a Phase-3-ready structured implementation specification."""
+        name = feature_name.strip()
+        if not name:
+            return {"error": "feature_name is required."}
+        ver_status = str(spec.get("verification_status", "partial")).strip().lower()
+        if ver_status not in VALID_VERIFICATION_STATUSES:
+            ver_status = "partial"
+        record: dict[str, Any] = {
+            "feature_name": name,
+            "user_objective": str(spec.get("user_objective", "")).strip(),
+            "required_functionality": list(spec.get("required_functionality") or []),
+            "existing_modules_to_modify": list(spec.get("existing_modules_to_modify") or []),
+            "new_modules_needed": list(spec.get("new_modules_needed") or []),
+            "required_dependencies": list(spec.get("required_dependencies") or []),
+            "api_and_auth": str(spec.get("api_and_auth", "")).strip(),
+            "integration_points": list(spec.get("integration_points") or []),
+            "expected_io": str(spec.get("expected_io", "")).strip(),
+            "testing_requirements": list(spec.get("testing_requirements") or []),
+            "risks_and_limitations": list(spec.get("risks_and_limitations") or []),
+            "documentation_sources": list(spec.get("documentation_sources") or []),
+            "linked_knowledge_key": str(spec.get("linked_knowledge_key", "")).strip(),
+            "verification_status": ver_status,
+            "retrieved_at": str(spec.get("retrieved_at") or _utc_now()),
+            "ttl_days": max(1, min(365, int(spec.get("ttl_days") or 30))),
+        }
+        mods = sorted(
+            set(related_modules or [])
+            | {str(m) for m in record["existing_modules_to_modify"] if m}
+            | {str(m) for m in record["new_modules_needed"] if m}
+        )
+        key = f"spec:{_slug(name)}"
+        self.memory.set_architecture_entry(
+            key=key,
+            category="impl_spec",
+            title=name,
+            content=json.dumps(record, ensure_ascii=False),
+            related_modules=mods,
+            source_fingerprint=source_fingerprint,
+        )
+        return self.get_implementation_spec(name) or {"key": key, "status": "saved"}
+
+    def get_implementation_spec(self, feature_or_key: str) -> dict[str, Any] | None:
+        """Retrieve a persisted implementation specification by name, key, or keyword."""
+        cleaned = feature_or_key.strip()
+        if not cleaned:
+            return None
+        direct = self.memory.get_architecture_entry(cleaned if cleaned.startswith("spec:") else f"spec:{_slug(cleaned)}")
+        if direct is not None:
+            return self._hydrate_structured_entry(direct)
+        matches = self.list_technical_knowledge(query=cleaned, category="impl_spec", include_stale=True, limit=1)
+        return matches[0] if matches else None
+
+    def list_technical_knowledge(
+        self,
+        query: str = "",
+        category: str = "tech_knowledge",
+        include_stale: bool = True,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """List stored technical knowledge or implementation specifications ranked by query relevance."""
+        cat = category.strip().lower()
+        entries = self.memory.search_architecture_entries(query="", category=cat, limit=100)
+        hydrated = [self._hydrate_structured_entry(e) for e in entries]
+        if not include_stale:
+            hydrated = [e for e in hydrated if not e.get("is_stale")]
+        q = query.strip()
+        if not q:
+            return hydrated[: max(1, min(50, int(limit)))]
+
+        tokens = [
+            tok for tok in re.findall(r"[a-z0-9_]+", q.lower())
+            if len(tok) >= 2 and tok not in {"the", "and", "how", "what", "does", "work", "with", "for", "api", "use", "learn", "about"}
+        ]
+        if not tokens:
+            tokens = [q.lower()]
+        scored: list[tuple[int, dict[str, Any]]] = []
+        for item in hydrated:
+            mods = " ".join(item.get("related_modules") or [])
+            title_low = str(item.get("title", "")).lower()
+            hay = f"{item.get('key', '')} {title_low} {mods} {item.get('content', '')}".lower()
+            score = 0
+            for tok in tokens:
+                if tok in title_low:
+                    score += 5
+                elif tok in mods.lower():
+                    score += 3
+                elif tok in hay:
+                    score += 1
+            if score > 0:
+                scored.append((score, item))
+        scored.sort(key=lambda pair: (-pair[0], pair[1].get("updated_at", "")))
+        return [item for _, item in scored[: max(1, min(50, int(limit)))]]
+
+    def record_recovery_pattern(
+        self,
+        source_component: str,
+        failure_kind: str,
+        recovery_action: str,
+        *,
+        outcome: str = "recovered",
+    ) -> None:
+        """Persist a verified research/provider error recovery pattern."""
+        self.record_error_pattern(
+            source_component,
+            failure_kind,
+            resolution=f"{recovery_action} (outcome={outcome})",
+        )

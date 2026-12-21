@@ -37,7 +37,7 @@ _SUBSYSTEM_RULES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("updater", "Cryptographically Signed GitHub Self-Updater", ("core/updater.py", "core/version.py", "tools/updater_tools.py")),
     ("voice_pipeline", "Zero-GPU CPU Wake-Word, Whisper STT & TTS Pipeline", ("voice/listener.py", "voice/speaker.py")),
     ("desktop_and_os", "Desktop Automation, Screen Vision & OS Tools", ("tools/app_control.py", "tools/system_ops.py", "tools/file_ops.py", "tools/code_runner.py")),
-    ("web_research", "Public Web Search & Verified Webpage Extraction", ("tools/web_research.py",)),
+    ("web_research", "Autonomous Research, Technical Learning & Webpage Extraction", ("core/research.py", "tools/web_research.py", "tools/tech_learning.py")),
     ("ui_bridge", "PySide6 Bridge & Frozen QML Hologram HUD", ("ui/app.py", "ui/bridge.py")),
     ("paths_config", "OS App-Data Path & Settings Resolution", ("core/paths.py", "core/progress.py")),
 )

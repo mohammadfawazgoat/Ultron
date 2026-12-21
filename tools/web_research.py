@@ -329,23 +329,39 @@ class _SafeRedirectHandler(HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, safe_url)
 
 
-def fetch_webpage(url: str, max_chars: int = 8000, timeout_seconds: int = 10) -> dict[str, Any]:
-    """Fetch a public HTTP/HTTPS webpage and extract readable text with its verified URL.
+from core.research import (
+    RichDocParser,
+    classify_source_url,
+    fetch_pypi_package,
+    search_github_repositories,
+    utc_now_iso,
+)
+
+def fetch_webpage(
+    url: str,
+    max_chars: int = 8000,
+    timeout_seconds: int = 10,
+    include_links: bool = False,
+    include_code_blocks: bool = False,
+) -> dict[str, Any]:
+    """Fetch a public HTTP/HTTPS webpage and extract readable text, metadata, and optional doc links/code.
 
     Use this tool after `web_research` to verify exact details (such as release versions,
-    dates, or official documentation) directly from the primary website.
+    dates, installation steps, or API signatures) directly from the primary website.
 
     Args:
         url: Public http:// or https:// URL to fetch.
         max_chars: Maximum extracted text characters to return (500-20000).
         timeout_seconds: Network timeout in seconds (2-15).
+        include_links: Return ranked documentation links discovered on the page for link following.
+        include_code_blocks: Return extracted `<pre>` code/example snippets from the page.
 
     Returns:
-        Dictionary containing verified url, status, title, content, and any error.
+        Dictionary containing verified url, status, source_type, retrieved_at, title, content, and any error.
     """
     safe_url, err = _validate_public_http_url(url)
     if err:
-        return {"url": url, "status": 0, "error": err}
+        return {"url": url, "status": 0, "verified": False, "error": err}
 
     limit = max(500, min(20000, int(max_chars)))
     timeout = max(2, min(15, int(timeout_seconds)))
@@ -364,44 +380,162 @@ def fetch_webpage(url: str, max_chars: int = 8000, timeout_seconds: int = 10) ->
             final_url = str(response.geturl() or safe_url)
             _, redir_err = _validate_public_http_url(final_url)
             if redir_err:
-                return {"url": final_url, "status": status, "error": redir_err}
+                return {"url": final_url, "status": status, "verified": False, "error": redir_err}
             if status != 200:
-                return {"url": final_url, "status": status, "error": f"Webpage returned HTTP {status}."}
+                return {"url": final_url, "status": status, "verified": False, "error": f"Webpage returned HTTP {status}."}
             ctype = response.headers.get_content_type()
             if ctype not in {"text/html", "application/xhtml+xml", "text/plain", "application/json"}:
-                return {"url": final_url, "status": status, "error": f"Unsupported content type: {ctype}"}
+                return {"url": final_url, "status": status, "verified": False, "error": f"Unsupported content type: {ctype}"}
             body = response.read(_MAX_RESPONSE_BYTES + 1)
     except HTTPError as exc:
-        return {"url": safe_url, "status": int(exc.code or 0), "error": f"HTTP {exc.code}: {exc.reason}"}
+        return {"url": safe_url, "status": int(exc.code or 0), "verified": False, "error": f"HTTP {exc.code}: {exc.reason}"}
     except (OSError, URLError, TimeoutError) as exc:
-        return {"url": safe_url, "status": 0, "error": f"Failed to fetch webpage: {exc}"}
+        return {"url": safe_url, "status": 0, "verified": False, "error": f"Failed to fetch webpage: {exc}"}
 
     if len(body) > _MAX_RESPONSE_BYTES:
         body = body[:_MAX_RESPONSE_BYTES]
     decoded = body.decode("utf-8", errors="replace")
+
+    source_type, _ = classify_source_url(final_url)
+    headings: list[str] = []
+    code_blocks: list[str] = []
+    doc_links: list[dict[str, str]] = []
 
     if ctype in {"text/plain", "application/json"}:
         text = decoded.strip()
         title = final_url
     else:
         if _is_challenge_response(200, decoded):
-            return {"url": final_url, "status": 200, "error": "Target webpage presented an anti-bot challenge."}
-        parser = _ReadableTextParser()
+            return {"url": final_url, "status": 200, "verified": False, "error": "Target webpage presented an anti-bot challenge."}
+        parser = RichDocParser(base_url=final_url)
         try:
             parser.feed(decoded)
         except Exception as exc:
-            return {"url": final_url, "status": 200, "error": f"HTML extraction failed: {exc}"}
+            return {"url": final_url, "status": 200, "verified": False, "error": f"HTML extraction failed: {exc}"}
         title = parser.extracted_title() or final_url
         text = parser.extracted_text()
+        headings = parser.headings[:20]
+        if include_code_blocks:
+            code_blocks = parser.code_blocks[:8]
+        if include_links:
+            doc_links = parser.relevant_doc_links(limit=12)
 
     truncated = len(text) > limit
-    return {
+    out: dict[str, Any] = {
         "url": final_url,
         "status": 200,
+        "verified": True,
+        "source_type": source_type,
+        "retrieved_at": utc_now_iso(),
         "title": title,
+        "headings": headings,
         "content": text[:limit],
         "truncated": truncated,
     }
+    if include_code_blocks:
+        out["code_blocks"] = code_blocks
+    if include_links:
+        out["doc_links"] = doc_links
+    return out
+
+
+def multi_provider_search(
+    query: str,
+    max_results: int = 6,
+    timeout_seconds: int = 8,
+    include_github: bool = True,
+) -> dict[str, Any]:
+    """Run resilient multi-provider web search tracking provider health and recovery events."""
+    cleaned = " ".join(query.strip().split())
+    if not cleaned:
+        return {"results": [], "providers_attempted": [], "recovery_events": [], "snippet_only": True}
+    if len(cleaned) > 300:
+        return {
+            "results": [],
+            "error": "Research queries are limited to 300 characters; do not send private data.",
+            "providers_attempted": [],
+            "recovery_events": [],
+            "snippet_only": True,
+        }
+
+    count = max(1, min(10, int(max_results)))
+    timeout = max(2, min(12, int(timeout_seconds)))
+    providers_attempted: list[dict[str, Any]] = []
+    recovery_events: list[str] = []
+    combined: list[dict[str, Any]] = []
+    seen_urls: set[str] = set()
+
+    ddg_attempts: list[tuple[str, str, bool, str]] = [
+        ("ddg_lite_get", _SEARCH_ENDPOINT, False, _USER_AGENTS[0]),
+        ("ddg_lite_post", _SEARCH_ENDPOINT, True, _USER_AGENTS[1]),
+        ("ddg_html_get", _HTML_SEARCH_ENDPOINT, False, _USER_AGENTS[2]),
+    ]
+    ddg_ok = False
+    for idx, (pname, endpoint, use_post, ua) in enumerate(ddg_attempts):
+        if idx > 0:
+            time.sleep(0.5 * (2 ** (idx - 1)))
+        status, parsed, err = _query_ddg_endpoint(endpoint, cleaned, timeout=timeout, ua=ua, use_post=use_post)
+        providers_attempted.append({"provider": pname, "status": status, "count": len(parsed), "error": err})
+        if parsed:
+            ddg_ok = True
+            if idx > 0:
+                recovery_events.append(f"Recovered via {pname} after earlier DuckDuckGo failure/challenge.")
+            for item in parsed:
+                u = item.get("url", "")
+                if u and u not in seen_urls:
+                    seen_urls.add(u)
+                    stype, prio = classify_source_url(u)
+                    combined.append({**item, "source_type": stype, "priority": prio, "provider": pname})
+            break
+
+    if not ddg_ok:
+        wiki_res = _fallback_wikipedia_search(cleaned, count=count, timeout=timeout)
+        providers_attempted.append({"provider": "wikipedia_api", "status": 200 if wiki_res else 0, "count": len(wiki_res), "error": "" if wiki_res else "No results or unreachable"})
+        if wiki_res:
+            recovery_events.append("Recovered from search provider failure via Wikipedia MediaWiki API.")
+        for item in wiki_res:
+            u = item.get("url", "")
+            if u and u not in seen_urls:
+                seen_urls.add(u)
+                combined.append({**item, "source_type": "secondary", "priority": 55, "provider": "wikipedia_api"})
+
+        se_res = _fallback_stackexchange_search(cleaned, count=count, timeout=timeout)
+        providers_attempted.append({"provider": "stackexchange_api", "status": 200 if se_res else 0, "count": len(se_res), "error": "" if se_res else "No results or unreachable"})
+        if se_res:
+            recovery_events.append("Recovered from search provider failure via StackExchange API.")
+        for item in se_res:
+            u = item.get("url", "")
+            if u and u not in seen_urls:
+                seen_urls.add(u)
+                combined.append({**item, "source_type": "secondary", "priority": 55, "provider": "stackexchange_api"})
+
+    if include_github and (not ddg_ok or len(combined) < 4):
+        gh = search_github_repositories(cleaned, max_results=3, timeout_seconds=timeout)
+        providers_attempted.append(
+            {"provider": "github_api", "status": gh.get("status", 0), "count": len(gh.get("results") or []), "error": str(gh.get("error") or "")}
+        )
+        if gh.get("results"):
+            if not ddg_ok:
+                recovery_events.append("Supplemented fallback search via GitHub repository API.")
+            for item in gh["results"]:
+                u = item.get("url", "")
+                if u and u not in seen_urls:
+                    seen_urls.add(u)
+                    combined.append({**item, "priority": 82, "provider": "github_api"})
+
+    combined.sort(key=lambda item: (-int(item.get("priority", 0)), str(item.get("url", ""))))
+    out: dict[str, Any] = {
+        "query": cleaned,
+        "results": combined[:count],
+        "providers_attempted": providers_attempted,
+        "recovery_events": recovery_events,
+        "snippet_only": True,
+        "retrieved_at": utc_now_iso(),
+    }
+    if not combined:
+        errs = "; ".join(f"{p['provider']}({p['status']}): {p['error']}" for p in providers_attempted if p.get("error"))
+        out["error"] = f"Web research unavailable ({errs or 'no results'})"
+    return out
 
 
 def web_research(query: str, max_results: int = 5, timeout_seconds: int = 8) -> list[dict[str, str]]:
