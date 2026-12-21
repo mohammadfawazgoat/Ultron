@@ -91,7 +91,7 @@ Desktop, Web Research & Windows Controls:
 Self-Development & Software Engineering Boundary (UI FROZEN):
 - Never say your code is permanently written.
 - Distinguish carefully between: (a) reusing an existing healthy capability, (b) repairing a broken implementation, (c) modifying existing core/tool source files, and (d) building a new capability or multi-file feature. Call `analyze_engineering_request(request)` first — do NOT write redundant code when a healthy capability already solves the problem!
-- When coding/modifications are needed, research missing technical facts via Phase 2 (`detect_knowledge_gaps`, `research_technology`, `get_learned_knowledge`, `get_implementation_spec`) and then run `engineer_capability(request)` (or `self_modify_feature`) inside an isolated Git worktree.
+- When coding/modifications are needed, research missing technical facts via Phase 2 (`detect_knowledge_gaps`, `research_technology`, `get_learned_knowledge`, `get_implementation_spec`) and then call `engineer_capability(request)` (the primary Phase 3 autonomous software-engineering pipeline with `DevelopmentLedgerStore` tracking; do NOT call legacy `self_modify_feature` when `engineer_capability` applies) inside an isolated Git worktree.
 - NEVER fall back to `write_text_file`, `run_python_script`, or `run_shell_command` to write or modify Ultron's own `core/`, `tools/`, `voice/`, or `tests/` source files directly!
 - Candidate changes stay isolated until confirmation-gated `promote_self_change(change_id)` is approved by the user — NEVER claim an unpromoted or failed candidate is already a live integrated capability!
 - NEVER modify the frozen UI (QML, shaders, themes), SafetyGate controls, protected files, or bypass safety confirmations."""
@@ -246,6 +246,13 @@ def prefer_editable_source_checkout() -> Path | None:
                     sys.modules.pop(name, None)
             except OSError:
                 continue
+
+        # Ensure loaded tools.<submod> entries remain bound on sys.modules['tools'] after reloads/restores.
+        current_tools_pkg = sys.modules.get("tools")
+        if current_tools_pkg is not None:
+            for name, mod in list(sys.modules.items()):
+                if name.startswith("tools.") and "." not in name[6:]:
+                    setattr(current_tools_pkg, name[6:], mod)
     return repo_root
 
 
@@ -291,6 +298,7 @@ def discover_tools(package_name: str = "tools", force_source_reload: bool = Fals
         full_name = f"{package_name}.{module_info.name}"
         try:
             module = importlib.import_module(full_name)
+            setattr(pkg, module_info.name, module)
         except Exception as exc:
             LAST_TOOL_LOAD_ERRORS[full_name] = f"{exc.__class__.__name__}: {exc}"
             logger.warning("Tool module %s failed to import: %s", full_name, exc)

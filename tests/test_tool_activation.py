@@ -11,7 +11,7 @@ from unittest import mock
 
 class DynamicToolActivationTests(unittest.TestCase):
     def test_promoted_source_tool_is_discovered_without_restarting_brain(self) -> None:
-        from core.brain import UltronBrain, discover_tools
+        from core.brain import UltronBrain, discover_tools, prefer_editable_source_checkout
 
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
@@ -20,6 +20,9 @@ class DynamicToolActivationTests(unittest.TestCase):
             (repo / "main.py").write_text("# temporary fixture\n", encoding="utf-8")
             (tool_dir / "__init__.py").write_text('"""Temporary tools fixture."""\n', encoding="utf-8")
 
+            saved_tool_mods = {
+                k: v for k, v in sys.modules.items() if k == "tools" or k.startswith("tools.")
+            }
             tools_package = importlib.import_module("tools")
             original_paths = list(tools_package.__path__)
             fixture_module = "tools.ultron_activation_fixture"
@@ -46,8 +49,12 @@ class DynamicToolActivationTests(unittest.TestCase):
                     self.assertIn("activation_probe", {fn.__name__ for fn in brain.tools})
                     self.assertEqual(refreshed, [False])
             finally:
+                for mod_name in list(sys.modules):
+                    if mod_name == "tools" or mod_name.startswith("tools."):
+                        sys.modules.pop(mod_name, None)
+                sys.modules.update(saved_tool_mods)
                 tools_package.__path__[:] = original_paths
-                sys.modules.pop(fixture_module, None)
+                prefer_editable_source_checkout()
 
 
 if __name__ == "__main__":

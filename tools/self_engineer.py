@@ -694,7 +694,9 @@ def _make_worktree_toolchain(
 
 
 def self_modify_feature(request: str, auto_rebuild: bool = False) -> str:
-    """Generate and validate a backend feature in an isolated Git branch; never deploy automatically.
+    """Legacy Phase-0 backend modification helper without DevelopmentLedgerStore tracking.
+
+    Prefer `engineer_capability(request)` for all new capabilities, bug fixes, and source modifications.
 
     Args:
         request: Natural-language description of a backend capability or fix.
