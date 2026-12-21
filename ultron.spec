@@ -61,6 +61,7 @@ hiddenimports += [
     "core.codebase",
     "core.architecture",
     "core.research",
+    "core.execution_ledger",
     "core.dev_changelog",
     "core.improvement",
     "core.selfdev",

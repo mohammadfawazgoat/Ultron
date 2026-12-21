@@ -27,6 +27,11 @@ from core.capabilities import (
     register_live_refresh_hook,
 )
 from core.codebase import get_codebase_index
+from core.execution_ledger import (
+    TurnExecutionLedger,
+    canonical_args_key,
+    mutation_target_key,
+)
 from core.improvement import start_scheduler_from_settings
 from core.memory import MemoryStore
 from core.paths import get_api_key, get_bundle_dir, get_source_repo_dir, load_settings, save_settings
@@ -646,43 +651,128 @@ class UltronBrain:
         args: dict[str, Any],
         failed_call_counts: dict[str, int],
         step_idx: int,
+        ledger: TurnExecutionLedger | None = None,
     ) -> dict[str, Any]:
         """Run one tool invocation and return a uniform structured execution envelope."""
         started = time.perf_counter()
         fn = tool_map.get(name)
         mod_name = getattr(fn, "__module__", "unknown") if fn is not None else "unregistered"
         safe_args = _json_safe(args)
-        try:
-            call_key = f"{name}:{json.dumps(safe_args, sort_keys=True, default=str)}"
-        except TypeError:
-            call_key = f"{name}:{safe_args!r}"
+        call_key = canonical_args_key(name, safe_args)
 
         if fn is None:
+            err_msg = (
+                f"Tool '{name}' is not registered in active runtime tools. "
+                "Call list_capabilities() to inspect active tools."
+            )
+            if ledger is not None:
+                return ledger.record_synthetic(
+                    step=step_idx,
+                    tool=name,
+                    module=mod_name,
+                    args=safe_args,
+                    status="error",
+                    output=None,
+                    error=err_msg,
+                    extra_context={"active_tool_count": len(self.tools)},
+                )
             return {
                 "tool": name,
                 "args": safe_args,
                 "status": "error",
                 "output": None,
-                "error": f"Tool '{name}' is not registered in active runtime tools. Call list_capabilities() to inspect active tools.",
+                "error": err_msg,
                 "duration_ms": 0,
                 "context": {"module": mod_name, "step": step_idx},
             }
 
-        prior_failures = failed_call_counts.get(call_key, 0)
-        if prior_failures >= 1:
-            return {
-                "tool": name,
-                "args": safe_args,
-                "status": "blocked",
-                "output": None,
-                "error": (
-                    f"Blocked duplicate call: '{name}' already failed ({prior_failures}x) with identical "
-                    "arguments in this turn. Analyze the prior error, change arguments or pick a different tool, "
-                    "or explain the blocker."
-                ),
-                "duration_ms": 0,
-                "context": {"module": mod_name, "step": step_idx, "duplicate_blocked": True},
-            }
+        if ledger is not None:
+            decision, prior_entry = ledger.preflight_lookup(name, safe_args)
+            if decision == "reuse" and prior_entry is not None:
+                target_key = mutation_target_key(name, safe_args)
+                idemp_hit = bool(
+                    target_key is not None
+                    and prior_entry.target_key == target_key
+                    and prior_entry.call_key != call_key
+                )
+                return ledger.record_synthetic(
+                    step=step_idx,
+                    tool=name,
+                    module=mod_name,
+                    args=safe_args,
+                    status="success",
+                    output=prior_entry.output,
+                    error="",
+                    extra_context={
+                        "reused_from_ledger": True,
+                        "original_call_id": prior_entry.call_id,
+                        "original_step": prior_entry.step,
+                        "idempotency_protected": idemp_hit or bool(prior_entry.target_key),
+                        "active_tool_count": len(self.tools),
+                    },
+                )
+            if decision == "block_uncertain":
+                prior_err = prior_entry.error if prior_entry is not None else "earlier interruption"
+                prior_id = prior_entry.call_id if prior_entry is not None else "?"
+                return ledger.record_synthetic(
+                    step=step_idx,
+                    tool=name,
+                    module=mod_name,
+                    args=safe_args,
+                    status="blocked",
+                    output=None,
+                    error=(
+                        f"Blocked unsafe repeat: prior call #{prior_id} to '{name}' was interrupted "
+                        f"and its outcome is uncertain ({prior_err}). Inspect or verify the target "
+                        "state before re-running this operation."
+                    ),
+                    extra_context={
+                        "uncertain_blocked": True,
+                        "original_call_id": prior_id,
+                        "active_tool_count": len(self.tools),
+                    },
+                )
+            if decision == "block_duplicate_failure":
+                prior_err = prior_entry.error if prior_entry is not None else "prior failure"
+                return ledger.record_synthetic(
+                    step=step_idx,
+                    tool=name,
+                    module=mod_name,
+                    args=safe_args,
+                    status="blocked",
+                    output=None,
+                    error=(
+                        f"Blocked duplicate call: '{name}' already failed with identical "
+                        f"arguments in this turn ({prior_err}). Analyze the prior error, change "
+                        "arguments or pick a different tool, or explain the blocker."
+                    ),
+                    extra_context={
+                        "duplicate_blocked": True,
+                        "active_tool_count": len(self.tools),
+                    },
+                )
+        else:
+            prior_failures = failed_call_counts.get(call_key, 0)
+            if prior_failures >= 1:
+                return {
+                    "tool": name,
+                    "args": safe_args,
+                    "status": "blocked",
+                    "output": None,
+                    "error": (
+                        f"Blocked duplicate call: '{name}' already failed ({prior_failures}x) with identical "
+                        "arguments in this turn. Analyze the prior error, change arguments or pick a different tool, "
+                        "or explain the blocker."
+                    ),
+                    "duration_ms": 0,
+                    "context": {"module": mod_name, "step": step_idx, "duplicate_blocked": True},
+                }
+
+        entry = (
+            ledger.begin_call(step=step_idx, tool=name, module=mod_name, args=safe_args)
+            if ledger is not None
+            else None
+        )
 
         status = "success"
         error_msg = ""
@@ -695,6 +785,13 @@ class UltronBrain:
             status = "error"
             error_msg = f"{exc.__class__.__name__}: {exc}"
             normalized_output = None
+        except BaseException as exc:
+            if ledger is not None and entry is not None:
+                ledger.mark_interrupted(
+                    entry,
+                    reason=f"{exc.__class__.__name__}: {exc}",
+                )
+            raise
 
         duration_ms = int(round((time.perf_counter() - started) * 1000))
         ctx: dict[str, Any] = {
@@ -703,6 +800,7 @@ class UltronBrain:
             "active_tool_count": len(self.tools),
         }
         if status in {"error", "unavailable"}:
+            prior_failures = failed_call_counts.get(call_key, 0)
             failed_call_counts[call_key] = prior_failures + 1
             ctx["failure_count_for_call"] = failed_call_counts[call_key]
             ctx["recovery_guidance"] = (
@@ -720,6 +818,16 @@ class UltronBrain:
                 except Exception:
                     pass
 
+        if ledger is not None and entry is not None:
+            return ledger.finalize_call(
+                entry,
+                status=status,
+                output=normalized_output,
+                error=error_msg,
+                duration_ms=duration_ms,
+                extra_context=ctx,
+            )
+
         return {
             "tool": name,
             "args": safe_args,
@@ -730,54 +838,68 @@ class UltronBrain:
             "context": ctx,
         }
 
-    def _send_once(self, text: str, raw_prompt: str | None = None) -> str:
+    def _send_once(
+        self,
+        text: str,
+        raw_prompt: str | None = None,
+        ledger: TurnExecutionLedger | None = None,
+    ) -> str:
         assert self._chat is not None
-        active_cfg = self._select_active_config(
-            raw_prompt or text,
-            self._chat_config,
-            getattr(self, "_chat_config_deep", None),
-        )
+        active_ledger = ledger if ledger is not None else TurnExecutionLedger(MAX_ORCHESTRATION_STEPS)
         if not hasattr(self, "last_execution_trace") or self.last_execution_trace is None:
             self.last_execution_trace = []
         failed_call_counts: dict[str, int] = {}
 
-        response = self._chat.send_message(text, config=active_cfg)
-        for step_idx in range(1, MAX_ORCHESTRATION_STEPS + 1):
-            calls = list(getattr(response, "function_calls", None) or [])
-            if not calls:
-                break
-            tool_map = {fn.__name__: fn for fn in self.tools}
-            response_parts: list[types.Part] = []
-            for call in calls:
-                name = str(getattr(call, "name", "") or "")
-                raw_args = getattr(call, "args", None) or {}
-                args = dict(raw_args) if isinstance(raw_args, dict) else {}
-                envelope = self._execute_tool_call(
-                    tool_map, name, args, failed_call_counts, step_idx
-                )
-                self.last_execution_trace.append(envelope)
-                logger.info(
-                    "Executed tool %s (%s, %dms) -> %s",
-                    name,
-                    envelope["status"],
-                    envelope["duration_ms"],
-                    str(envelope["error"] or envelope["output"])[:160],
-                )
-                part_kwargs: dict[str, Any] = {"name": name, "response": envelope}
-                call_id = getattr(call, "id", None)
-                if call_id:
-                    part_kwargs["id"] = call_id
-                response_parts.append(types.Part.from_function_response(**part_kwargs))
-
-            # Reload tools & update chat_config mid-turn so newly promoted or runtime-registered
-            # tools become callable on the very next model step of the SAME user request.
-            self._refresh_tool_registry_if_changed(rebuild_chat=False)
+        try:
             active_cfg = self._select_active_config(
                 raw_prompt or text,
                 self._chat_config,
                 getattr(self, "_chat_config_deep", None),
             )
-            response = self._chat.send_message(response_parts, config=active_cfg)
+            response = self._chat.send_message(text, config=active_cfg)
+            while active_ledger.remaining_rounds() > 0:
+                calls = list(getattr(response, "function_calls", None) or [])
+                if not calls:
+                    break
+                step_idx = active_ledger.consume_round()
+                tool_map = {fn.__name__: fn for fn in self.tools}
+                response_parts: list[types.Part] = []
+                for call in calls:
+                    name = str(getattr(call, "name", "") or "")
+                    raw_args = getattr(call, "args", None) or {}
+                    args = dict(raw_args) if isinstance(raw_args, dict) else {}
+                    envelope = self._execute_tool_call(
+                        tool_map,
+                        name,
+                        args,
+                        failed_call_counts,
+                        step_idx,
+                        ledger=active_ledger,
+                    )
+                    logger.info(
+                        "Executed tool %s (%s, %dms) -> %s",
+                        name,
+                        envelope["status"],
+                        envelope["duration_ms"],
+                        str(envelope["error"] or envelope["output"])[:160],
+                    )
+                    part_kwargs: dict[str, Any] = {"name": name, "response": envelope}
+                    call_id = getattr(call, "id", None)
+                    if call_id:
+                        part_kwargs["id"] = call_id
+                    response_parts.append(types.Part.from_function_response(**part_kwargs))
+
+                # Reload tools & update chat_config mid-turn so newly promoted or runtime-registered
+                # tools become callable on the very next model step of the SAME user request.
+                self._refresh_tool_registry_if_changed(rebuild_chat=False)
+                active_cfg = self._select_active_config(
+                    raw_prompt or text,
+                    self._chat_config,
+                    getattr(self, "_chat_config_deep", None),
+                )
+                response = self._chat.send_message(response_parts, config=active_cfg)
+        finally:
+            self.last_execution_trace = active_ledger.snapshot_trace()
 
         out = (getattr(response, "text", None) or "").strip()
         if out:
@@ -899,12 +1021,13 @@ class UltronBrain:
 
             reply = ""
             last_error: Exception | None = None
+            ledger = TurnExecutionLedger(max_steps=MAX_ORCHESTRATION_STEPS)
             self.last_execution_trace = []
             runtime_ctx = self._build_runtime_context(cleaned)
             outbound_prompt = f"{cleaned}\n[RUNTIME STATE | {runtime_ctx}]" if runtime_ctx else cleaned
 
             try:
-                reply = self._send_once(outbound_prompt, raw_prompt=cleaned)
+                reply = self._send_once(outbound_prompt, raw_prompt=cleaned, ledger=ledger)
             except Exception as exc:
                 last_error = exc
                 err_str = str(exc)
@@ -914,12 +1037,21 @@ class UltronBrain:
                     or "503" in err_str
                     or "UNAVAILABLE" in err_str
                     or "500" in err_str
+                    or "504" in err_str
+                    or "DEADLINE_EXCEEDED" in err_str.upper()
                     or "TIMEOUT" in err_str.upper()
                     or "TIMED OUT" in err_str.upper()
                     or self._is_quota_error(exc)
                 ):
                     retry_models = [m for m in FALLBACK_MODELS if m != self.model_name] + list(FALLBACK_MODELS)
                     for alt_idx, alt_model in enumerate(retry_models):
+                        if ledger.remaining_rounds() <= 0:
+                            logger.warning(
+                                "Reached %d-step turn ceiling before fallback model %s",
+                                MAX_ORCHESTRATION_STEPS,
+                                alt_model,
+                            )
+                            break
                         try:
                             logger.warning(
                                 "Model %s failed (%s); trying %s (pass %d)",
@@ -931,7 +1063,17 @@ class UltronBrain:
                             self.model_name = alt_model
                             self.refresh_client()
                             time.sleep(1.2 if alt_idx < len(FALLBACK_MODELS) else 2.2)
-                            reply = self._send_once(outbound_prompt, raw_prompt=cleaned)
+                            ledger.begin_fallback_pass()
+                            retry_prompt = (
+                                ledger.build_resume_prompt(outbound_prompt)
+                                if ledger.has_prior_activity
+                                else outbound_prompt
+                            )
+                            reply = self._send_once(
+                                retry_prompt,
+                                raw_prompt=cleaned,
+                                ledger=ledger,
+                            )
                             try:
                                 settings = load_settings()
                                 settings["gemini_model"] = alt_model
@@ -942,6 +1084,8 @@ class UltronBrain:
                         except Exception as alt_exc:
                             last_error = alt_exc
                             continue
+
+            self.last_execution_trace = ledger.snapshot_trace()
 
             if not reply:
                 if last_error is not None and self._is_quota_error(last_error):
