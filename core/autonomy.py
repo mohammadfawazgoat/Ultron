@@ -653,7 +653,20 @@ def evaluate_unified_request(
         )
         top_name_hits = sum(1 for t in tokens if top_cap and t in str(top_cap.get("name", "")).lower())
         top_total_hits = sum(1 for t in tokens if t in top_hay)
-        strong_cap_match = bool(top_cap and (top_name_hits >= 1 or (top_total_hits >= 2 and not _BUILD_INTENT_RE.search(cleaned))))
+        active_cap_names = {str(c.get("name", "")).lower() for c in active_caps if c.get("name")}
+        explicit_cap_called = any(re.search(rf"\b{re.escape(nm)}\b", cleaned, re.IGNORECASE) for nm in active_cap_names)
+        explicit_new_cap_build = bool(
+            re.search(
+                r"\b(create|build|develop|engineer|implement|add)\s+(?:a\s+)?new\s+(?:capability|tool|feature|module|function)\b",
+                cleaned,
+                re.IGNORECASE,
+            )
+        )
+        strong_cap_match = bool(
+            top_cap
+            and not (explicit_new_cap_build and not explicit_cap_called)
+            and (top_name_hits >= 1 or (top_total_hits >= 2 and not _BUILD_INTENT_RE.search(cleaned)))
+        )
         matched_distinct_modules = {
             str(c.get("module", ""))
             for c in active_caps
@@ -1065,7 +1078,18 @@ class AutonomousOrchestrator:
                         return {"status": prom.get("status", "failed"), "run_id": run_id, "reason": reason, "plan": task_store.get(run_id)}
                     task_store.update_step(run_id, step["index"], "completed", f"Activated {prom.get('activated_capabilities')}.")
 
-                elif kind in {"execute", "plan", "verify"}:
+                elif kind == "plan":
+                    ctx = gather_unified_knowledge_context(original_request, memory=self.memory)
+                    artifacts["reused_knowledge"] = ctx.get("fresh_knowledge") or []
+                    artifacts["matched_tools"] = [c.get("name") for c in (ctx.get("active_capabilities") or [])[:6]]
+                    task_store.update_step(
+                        run_id,
+                        step["index"],
+                        "completed",
+                        f"Prepared plan with {len(artifacts['matched_tools'])} tool(s) and {len(artifacts['reused_knowledge'])} knowledge hit(s).",
+                    )
+
+                elif kind in {"execute", "verify"}:
                     prior_notes = ""
                     if artifacts.get("reused_knowledge"):
                         prior_notes += f"\n[REUSED KNOWLEDGE: {json.dumps(artifacts['reused_knowledge'], default=str)[:800]}]"
