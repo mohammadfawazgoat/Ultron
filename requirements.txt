@@ -17,4 +17,7 @@ kokoro-onnx
 piper-tts
 pyttsx3
 pillow
+pypdf
+python-docx
+cryptography
 pyinstaller

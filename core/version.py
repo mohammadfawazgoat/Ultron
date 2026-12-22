@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 APP_NAME = "Ultron"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 GITHUB_REPO = "mohammadfawazgoat/Ultron"
 GITHUB_RELEASE_PAGE = f"https://github.com/{GITHUB_REPO}/releases"
 GITHUB_API_LATEST_RELEASE = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -24,7 +24,7 @@ _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 
 
 def parse_semver(version: str) -> tuple[int, int, int] | None:
-    """Parse a strict numeric semantic version string ('v1.3.0' or '1.3.0')."""
+    """Parse a strict numeric semantic version string ('v1.4.0' or '1.4.0')."""
     match = _SEMVER_RE.fullmatch((version or "").strip())
     if not match:
         return None

@@ -4,11 +4,58 @@
 import sys
 
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.win32.versioninfo import (
+    FixedFileInfo,
+    StringFileInfo,
+    StringStruct,
+    StringTable,
+    VSVersionInfo,
+    VarFileInfo,
+    VarStruct,
+)
 
 # `collect_submodules` resolves packages through sys.path; PyInstaller does not
 # always put the checkout on it, so add the spec directory explicitly.
 if SPECPATH not in sys.path:
     sys.path.insert(0, SPECPATH)
+
+from core.version import APP_VERSION, parse_semver
+
+_ver_tuple = parse_semver(APP_VERSION) or (1, 4, 0)
+_ver_quad = (*_ver_tuple, 0)
+_version_str = f"{_ver_tuple[0]}.{_ver_tuple[1]}.{_ver_tuple[2]}.0"
+
+_version_info = VSVersionInfo(
+    ffi=FixedFileInfo(
+        filevers=_ver_quad,
+        prodvers=_ver_quad,
+        mask=0x3F,
+        flags=0x0,
+        OS=0x40004,
+        fileType=0x1,
+        subtype=0x0,
+        date=(0, 0),
+    ),
+    kids=[
+        StringFileInfo(
+            [
+                StringTable(
+                    "040904B0",
+                    [
+                        StringStruct("CompanyName", "Ultron Desktop AI"),
+                        StringStruct("FileDescription", "Ultron Desktop AI Voice Assistant"),
+                        StringStruct("FileVersion", _version_str),
+                        StringStruct("InternalName", "Ultron"),
+                        StringStruct("OriginalFilename", "Ultron.exe"),
+                        StringStruct("ProductName", "Ultron"),
+                        StringStruct("ProductVersion", APP_VERSION),
+                    ],
+                )
+            ]
+        ),
+        VarFileInfo([VarStruct("Translation", [0x0409, 1200])]),
+    ],
+)
 
 block_cipher = None
 
@@ -34,6 +81,9 @@ for pkg in (
     "kokoro_onnx",
     "espeakng_loader",
     "piper",
+    "docx",
+    "pypdf",
+    "certifi",
 ):
     try:
         datas += collect_data_files(pkg)
@@ -50,11 +100,15 @@ hiddenimports = [
     "PySide6.QtQuickControls2",
 ]
 hiddenimports += collect_submodules("tools")
-# Tools are shipped as hot-reloadable data files, so their core imports are not
-# discovered by static analysis. Bundle every core module explicitly.
+# Tools are shipped as hot-reloadable data files, so their core/voice/document imports
+# are not discovered by static analysis. Bundle every module & runtime package explicitly.
 hiddenimports += collect_submodules("core")
+hiddenimports += collect_submodules("voice")
+hiddenimports += collect_submodules("pypdf")
+hiddenimports += collect_submodules("docx")
 hiddenimports += [
     "core.orchestrator",
+    "core.autonomy",
     "core.task_runs",
     "core.coding_providers",
     "core.capabilities",
@@ -123,6 +177,7 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon="assets/ultron.ico",
+    version=_version_info,
 )
 
 coll = COLLECT(

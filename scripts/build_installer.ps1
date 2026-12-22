@@ -30,9 +30,15 @@ if (-not (Test-Path $IconPath)) {
     & $PythonExe (Join-Path $RepoRoot "scripts\generate_icon.py")
 }
 
-Write-Host "[2/6] Compiling GLSL shaders for Qt6..." -ForegroundColor Cyan
-& $QsbExe --qt6 -o (Join-Path $RepoRoot "ui\shaders\orb.frag.qsb") (Join-Path $RepoRoot "ui\shaders\orb.frag")
-& $QsbExe --qt6 -o (Join-Path $RepoRoot "ui\shaders\hologram.frag.qsb") (Join-Path $RepoRoot "ui\shaders\hologram.frag")
+Write-Host "[2/6] Checking compiled GLSL shaders for Qt6..." -ForegroundColor Cyan
+$OrbQsb = Join-Path $RepoRoot "ui\shaders\orb.frag.qsb"
+$HoloQsb = Join-Path $RepoRoot "ui\shaders\hologram.frag.qsb"
+if (-not (Test-Path $OrbQsb)) {
+    & $QsbExe --qt6 -o $OrbQsb (Join-Path $RepoRoot "ui\shaders\orb.frag")
+}
+if (-not (Test-Path $HoloQsb)) {
+    & $QsbExe --qt6 -o $HoloQsb (Join-Path $RepoRoot "ui\shaders\hologram.frag")
+}
 
 Write-Host "[3/6] Packaging Ultron v$Version via PyInstaller (ultron.spec -> dist_new)..." -ForegroundColor Cyan
 & $PyInstallerExe --noconfirm --clean --distpath (Join-Path $RepoRoot "dist_new") --workpath (Join-Path $RepoRoot "build_new") (Join-Path $RepoRoot "ultron.spec")
