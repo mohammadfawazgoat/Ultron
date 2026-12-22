@@ -884,6 +884,7 @@ class AutonomousOrchestrator:
                 "budget": {"max_steps": max_steps, "max_retries": max_retries, "timeout_seconds": timeout_seconds},
                 "dev_run_id": "",
                 "change_id": (decision.get("awaiting_candidates") or [""])[0],
+                "matched_capabilities": list(decision.get("matched_capabilities") or []),
                 "ledger_state": {},
                 "artifacts": {},
                 "recoveries": [],
@@ -1101,7 +1102,15 @@ class AutonomousOrchestrator:
                             f"\n[NEWLY ACTIVATED CAPABILITIES: {', '.join(str(c) for c in activated_caps)} — "
                             "invoke the activated capability directly to fulfill the request.]"
                         )
+                    elif meta.get("matched_capabilities") and meta.get("primary_mode") in {"direct_execution", "multi_tool_execution"}:
+                        prior_notes += (
+                            f"\n[AVAILABLE TOOLS: {', '.join(str(c) for c in meta['matched_capabilities'][:5])} — "
+                            "invoke the required registered tool function(s) directly.]"
+                        )
                     if kind == "verify" and artifacts.get("execution_reply"):
+                        if meta.get("primary_mode") == "direct_execution" and meta.get("matched_capabilities") and not artifacts.get("tools_used"):
+                            task_store.update_step(run_id, step["index"], "failed", "Verification failed: no matching tool was actually invoked.")
+                            return {"status": "failed", "run_id": run_id, "error": "Execution narrated without invoking any matched tool.", "plan": task_store.get(run_id)}
                         task_store.update_step(run_id, step["index"], "completed", "Execution output verified.")
                         continue
 
@@ -1117,6 +1126,30 @@ class AutonomousOrchestrator:
                         )
                         trace = getattr(self.brain, "last_execution_trace", []) or []
                         _checkpoint_ledger(ledger)
+
+                        # Guard against text-only narration when executable matched/activated tools were expected
+                        expected_tools = activated_caps or (
+                            meta.get("matched_capabilities")
+                            if meta.get("primary_mode") in {"direct_execution", "multi_tool_execution"}
+                            else []
+                        )
+                        successful_calls = [t for t in trace if t.get("status") == "success"]
+                        if expected_tools and not successful_calls and attempt_idx < max_retries:
+                            recoveries.append(
+                                {
+                                    "attempt": attempt_idx + 1,
+                                    "tool": str(expected_tools[0]),
+                                    "category": "missing_tool_invocation",
+                                    "error": "Model returned text without calling expected active tool.",
+                                    "strategy": "Re-prompted model to invoke registered capability directly.",
+                                }
+                            )
+                            prompt_to_run = (
+                                f"{original_request}{prior_notes}\n"
+                                f"[ACTION REQUIRED: You did not invoke any tool call. Call registered tool(s) "
+                                f"{', '.join(str(x) for x in expected_tools[:4])} directly now and return the real tool output.]"
+                            ).strip()
+                            continue
 
                         # Detect unrecovered tool failure from this execution attempt
                         unrecovered: dict[str, Any] | None = None

@@ -99,7 +99,7 @@ Self-Development & Software Engineering Boundary (UI FROZEN):
 - Unified Autonomous Intelligence (Phase 5):
   - Evaluate whether the request needs direct tool execution, multi-tool orchestration, reusing fresh technical knowledge, researching primary documentation, repairing a broken module, modifying existing source code, engineering a new capability, or resuming an interrupted/post-restart task.
   - Before coding or researching, check `MatchedTools`, `StoredTech`, `ReusableRuns`, and `evaluate_request_strategy`. Reuse healthy tools or fresh verified knowledge when already present.
-  - Distinguish unverified attempts from verified completion: never record or claim a task as learned/completed until its execution output or post-integration test is actually verified.
+  - Distinguish unverified attempts from verified completion: never record or claim a task as learned/completed until its execution output or post-integration test is actually verified, and never narrate or simulate tool execution (such as '*(Executing...)*') in text without invoking the real registered tool function.
   - On interruption/fallback, continue cleanly from the persisted execution ledger without repeating already completed mutating operations.
   - NEVER fall back to `write_text_file`, `run_python_script`, or `run_shell_command` to write or modify Ultron's own `core/`, `tools/`, `voice/`, or `tests/` source files directly, and NEVER modify the frozen UI (QML, shaders, themes), SafetyGate controls, protected files, or bypass safety confirmations."""
 

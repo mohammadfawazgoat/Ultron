@@ -463,6 +463,21 @@ class TestPhase5Autonomy(unittest.TestCase):
         self.assertIn("stats retrieved", out.lower())
         self.assertEqual(checkpoints, [1])
 
+    def test_narration_without_tool_call_retries_and_verifies(self) -> None:
+        brain = _DummyMemoryBrain(
+            self.memory,
+            replies=[
+                ("*(Executing diagnostic scan...)*", []),
+                ("CPU is 4.2%, RAM is 48.0%.", [{"tool": "get_system_stats", "args": {}, "status": "success"}]),
+            ],
+        )
+        orch = autonomy.AutonomousOrchestrator(brain, memory=self.memory)
+        res = orch.run_goal("check my cpu and ram stats", allow_llm_planning=False)
+        self.assertEqual(res["status"], "completed")
+        self.assertEqual(len(brain.calls), 2)
+        self.assertIn("ACTION REQUIRED", brain.calls[1]["prompt"])
+        self.assertIn("get_system_stats", res["artifacts"]["tools_used"])
+
     def test_task_management_tools_schema_compliance(self) -> None:
         from core.capabilities import capabilities_from_functions
         from tools import task_management
