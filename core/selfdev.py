@@ -812,7 +812,15 @@ class SelfDevelopmentStore:
     def diff_text(self, change_id: str, max_chars: int = 9000) -> str:
         record = self.get(change_id)
         workspace = Path(record["workspace"])
-        paths = self._changed_paths(record)
+        commit_sha = record.get("commit_sha")
+        if commit_sha:
+            paths = [
+                line.strip().replace("\\", "/")
+                for line in self._git(workspace, "diff-tree", "--no-commit-id", "--name-only", "-r", str(commit_sha)).splitlines()
+                if line.strip()
+            ]
+        else:
+            paths = self._changed_paths(record)
         if not paths:
             return "No candidate diff."
         for rel in paths:
@@ -823,7 +831,6 @@ class SelfDevelopmentStore:
                 allow_new_test=True,
                 allow_new_core=True,
             )
-        commit_sha = record.get("commit_sha")
         if commit_sha:
             diff = self._git(workspace, "show", "--format=", "--binary", str(commit_sha), timeout=60)
         else:
