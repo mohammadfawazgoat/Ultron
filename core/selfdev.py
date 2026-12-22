@@ -860,40 +860,327 @@ class SelfDevelopmentStore:
         self._save(record)
         return commit_sha
 
+    def check_compatibility(self, change_id: str) -> dict[str, Any]:
+        """Inspect candidate metadata, branch history, and concurrent edits before integration."""
+        if not (self.repo_root / ".git").exists() and not (self.repo_root / ".git").is_file():
+            return {
+                "compatible": False,
+                "fast_forward": False,
+                "reason": "Self-integration requires an editable Git checkout; standalone packaged installs are read-only.",
+                "conflicts": [],
+                "overlapping_files": [],
+                "target_branch": "",
+                "current_head": "",
+                "base_sha": "",
+                "commit_sha": "",
+                "working_tree_dirty": False,
+            }
+
+        record = self.get(change_id)
+        commit_sha = str(record.get("commit_sha") or "").strip()
+        branch = str(record.get("branch") or "").strip()
+        base_sha = str(record.get("base_sha") or "").strip()
+        files = list(record.get("files") or [])
+
+        dirty = bool(self._git(self.repo_root, "status", "--porcelain"))
+        current_head = self._git(self.repo_root, "rev-parse", "HEAD")
+        target_branch = self._git(self.repo_root, "rev-parse", "--abbrev-ref", "HEAD")
+        conflicts = self.verify_no_concurrent_edits(change_id)
+
+        if dirty:
+            return {
+                "compatible": False,
+                "fast_forward": False,
+                "reason": "Source checkout has uncommitted local edits; refusing to integrate over a dirty working tree.",
+                "conflicts": conflicts,
+                "overlapping_files": [],
+                "target_branch": target_branch,
+                "current_head": current_head,
+                "base_sha": base_sha,
+                "commit_sha": commit_sha,
+                "working_tree_dirty": True,
+            }
+
+        if not commit_sha:
+            return {
+                "compatible": False,
+                "fast_forward": False,
+                "reason": "Candidate has no committed checkpoint SHA.",
+                "conflicts": conflicts,
+                "overlapping_files": [],
+                "target_branch": target_branch,
+                "current_head": current_head,
+                "base_sha": base_sha,
+                "commit_sha": "",
+                "working_tree_dirty": False,
+            }
+
+        cat_proc = subprocess.run(
+            ["git", "cat-file", "-t", commit_sha],
+            cwd=str(self.repo_root),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if cat_proc.returncode != 0 or cat_proc.stdout.strip() != "commit":
+            return {
+                "compatible": False,
+                "fast_forward": False,
+                "reason": f"Candidate commit {commit_sha[:12]} is missing from Git object database.",
+                "conflicts": conflicts,
+                "overlapping_files": [],
+                "target_branch": target_branch,
+                "current_head": current_head,
+                "base_sha": base_sha,
+                "commit_sha": commit_sha,
+                "working_tree_dirty": False,
+            }
+
+        # Verify commit's file hashes still match recorded candidate hashes (LF/CRLF-safe on Windows).
+        cand_hashes = dict(record.get("candidate_hashes") or {})
+        workspace = Path(record["workspace"])
+        for rel in files:
+            recorded_cand = cand_hashes.get(rel)
+            if not recorded_cand:
+                continue
+            cand_work_file = (workspace / rel).resolve()
+            if cand_work_file.is_file():
+                work_raw = _file_sha256(cand_work_file)
+                if work_raw != recorded_cand:
+                    conflicts.append(
+                        f"{rel}: worktree file hash changed unexpectedly ({recorded_cand[:10]} -> {work_raw[:10]})"
+                    )
+                    continue
+            blob_proc = subprocess.run(
+                ["git", "show", f"{commit_sha}:{rel}"],
+                cwd=str(self.repo_root),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if blob_proc.returncode == 0:
+                raw_blob = hashlib.sha256(blob_proc.stdout).hexdigest()
+                if raw_blob != recorded_cand:
+                    norm_blob = hashlib.sha256(blob_proc.stdout.replace(b"\r\n", b"\n")).hexdigest()
+                    norm_work = (
+                        hashlib.sha256(cand_work_file.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+                        if cand_work_file.is_file()
+                        else ""
+                    )
+                    if not (norm_work and norm_blob == norm_work):
+                        conflicts.append(
+                            f"{rel}: candidate commit hash changed unexpectedly ({recorded_cand[:10]} -> {raw_blob[:10]})"
+                        )
+
+        if conflicts:
+            return {
+                "compatible": False,
+                "fast_forward": False,
+                "reason": (
+                    "Concurrent source changes detected since staging; refusing to overwrite: "
+                    + "; ".join(conflicts)
+                ),
+                "conflicts": conflicts,
+                "overlapping_files": [],
+                "target_branch": target_branch,
+                "current_head": current_head,
+                "base_sha": base_sha,
+                "commit_sha": commit_sha,
+                "working_tree_dirty": False,
+            }
+
+        fast_forward = current_head == base_sha
+        overlapping_files: list[str] = []
+        if not fast_forward and base_sha:
+            changed_since_base = {
+                line.strip().replace("\\", "/")
+                for line in self._git(self.repo_root, "diff", "--name-only", f"{base_sha}..HEAD").splitlines()
+                if line.strip()
+            }
+            overlapping_files = sorted(set(files) & changed_since_base)
+            if overlapping_files:
+                return {
+                    "compatible": False,
+                    "fast_forward": False,
+                    "reason": (
+                        "Destination branch modified files touched by candidate since staging: "
+                        + ", ".join(overlapping_files)
+                    ),
+                    "conflicts": conflicts,
+                    "overlapping_files": overlapping_files,
+                    "target_branch": target_branch,
+                    "current_head": current_head,
+                    "base_sha": base_sha,
+                    "commit_sha": commit_sha,
+                    "working_tree_dirty": False,
+                }
+            # Non-destructive conflict check using git merge-tree --write-tree when available.
+            mt = subprocess.run(
+                ["git", "merge-tree", "--write-tree", current_head, commit_sha],
+                cwd=str(self.repo_root),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if mt.returncode != 0:
+                return {
+                    "compatible": False,
+                    "fast_forward": False,
+                    "reason": f"Candidate merge conflict precheck failed on {branch or commit_sha[:12]}: {(mt.stderr or mt.stdout).strip()[:400]}",
+                    "conflicts": conflicts,
+                    "overlapping_files": overlapping_files,
+                    "target_branch": target_branch,
+                    "current_head": current_head,
+                    "base_sha": base_sha,
+                    "commit_sha": commit_sha,
+                    "working_tree_dirty": False,
+                }
+
+        return {
+            "compatible": True,
+            "fast_forward": fast_forward,
+            "reason": "Clean fast-forward ready." if fast_forward else "Clean non-overlapping merge ready.",
+            "conflicts": [],
+            "overlapping_files": [],
+            "target_branch": target_branch,
+            "current_head": current_head,
+            "base_sha": base_sha,
+            "commit_sha": commit_sha,
+            "working_tree_dirty": False,
+        }
+
+    def _git_revert_commit(self, commit: str) -> str:
+        """Revert either a linear commit or a two-parent merge commit cleanly on HEAD."""
+        parents_line = self._git(self.repo_root, "rev-list", "--parents", "-n", "1", commit)
+        parent_count = max(0, len(parents_line.split()) - 1)
+        args = [
+            "-c", "user.name=Ultron Self-Developer",
+            "-c", "user.email=ultron-selfdev@localhost",
+            "-c", f"core.hooksPath={self._hooks_dir()}",
+            "revert",
+            "--no-edit",
+        ]
+        if parent_count > 1:
+            args.extend(["-m", "1"])
+        args.append(commit)
+        self._git(self.repo_root, *args, timeout=120)
+        return self._git(self.repo_root, "rev-parse", "HEAD")
+
     def promote(self, change_id: str, safety_gate: Any) -> dict[str, Any]:
         record = self.get(change_id)
         if record.get("status") != "awaiting_approval" or not record.get("commit_sha"):
             raise SelfDevError("This change is not validated and ready for approval.")
-        if self._git(self.repo_root, "status", "--porcelain"):
-            raise SelfDevError("Source checkout became dirty; refusing to promote over local edits.")
-        current_sha = self._git(self.repo_root, "rev-parse", "HEAD")
-        if current_sha != record["base_sha"]:
-            raise SelfDevError("Source checkout changed since staging. Create a fresh candidate against the new revision.")
-        concurrent = self.verify_no_concurrent_edits(change_id)
-        if concurrent:
-            raise SelfDevError(
-                "Concurrent source changes detected since staging; refusing to overwrite: "
-                + "; ".join(concurrent)
-            )
+        compat = self.check_compatibility(change_id)
+        if not compat.get("compatible"):
+            raise SelfDevError(str(compat.get("reason") or "Candidate is not compatible with destination checkout."))
+
         diff = self.diff_text(change_id, max_chars=6500)
+        deps_text = ", ".join(record.get("dependencies") or []) or "none"
         if not safety_gate.confirm(
             "self_promote_code",
             f"Promote validated self-change {change_id}",
-            details=(f"Request: {record['request']}\nBranch: {record['branch']}\n\n{diff}"),
+            details=(
+                f"Request: {record['request']}\n"
+                f"Branch: {record['branch']} -> {compat['target_branch']}\n"
+                f"Candidate Commit: {record.get('commit_sha')}\n"
+                f"Dependencies: {deps_text}\n\n{diff}"
+            ),
         ):
             record.update(status="awaiting_approval", last_decision="denied")
             self._save(record)
             return {"status": "denied", "change_id": change_id}
 
-        self._git(
-            self.repo_root,
-            "-c", f"core.hooksPath={self._hooks_dir()}",
-            "merge", "--ff-only", record["branch"], timeout=120,
-        )
+        merge_target = str(record.get("branch") or record.get("commit_sha"))
+        try:
+            if compat.get("fast_forward", True):
+                self._git(
+                    self.repo_root,
+                    "-c", f"core.hooksPath={self._hooks_dir()}",
+                    "merge", "--ff-only", merge_target, timeout=120,
+                )
+                merge_strategy = "ff-only"
+            else:
+                self._git(
+                    self.repo_root,
+                    "-c", "user.name=Ultron Self-Developer",
+                    "-c", "user.email=ultron-selfdev@localhost",
+                    "-c", f"core.hooksPath={self._hooks_dir()}",
+                    "merge", "--no-ff", "-m",
+                    f"Integrate self-development candidate {change_id}: {record['request'][:64]}",
+                    merge_target, timeout=120,
+                )
+                merge_strategy = "no-ff"
+        except SelfDevError:
+            subprocess.run(
+                ["git", "merge", "--abort"],
+                cwd=str(self.repo_root),
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            raise
+
         promoted_sha = self._git(self.repo_root, "rev-parse", "HEAD")
-        record.update(status="promoted", promoted_sha=promoted_sha, promoted_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+        record.update(
+            status="promoted",
+            last_decision="approved",
+            candidate_commit=record.get("commit_sha"),
+            promoted_sha=promoted_sha,
+            merge_strategy=merge_strategy,
+            target_branch=compat.get("target_branch", ""),
+            promoted_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        )
         self._save(record)
-        return {"status": "promoted", "change_id": change_id, "commit": promoted_sha, "files": record.get("files", [])}
+        return {
+            "status": "promoted",
+            "change_id": change_id,
+            "commit": promoted_sha,
+            "candidate_commit": record.get("commit_sha"),
+            "merge_strategy": merge_strategy,
+            "target_branch": compat.get("target_branch", ""),
+            "files": record.get("files", []),
+        }
+
+    def revert_failed_integration(
+        self,
+        change_id: str,
+        *,
+        promoted_sha: str = "",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Transactionally revert an approved promotion after post-integration activation failure."""
+        record = self.get(change_id)
+        commit = promoted_sha.strip() or str(record.get("promoted_sha") or "").strip()
+        if not commit:
+            raise SelfDevError("Cannot revert failed integration without a promoted commit SHA.")
+        if self._git(self.repo_root, "status", "--porcelain"):
+            raise SelfDevError("Source checkout has local edits; refusing automatic revert over uncommitted files.")
+        is_ancestor = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", commit, "HEAD"],
+            cwd=str(self.repo_root),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if is_ancestor.returncode != 0:
+            raise SelfDevError("Promoted commit is not an ancestor of HEAD; cannot auto-revert safely.")
+        rollback_sha = self._git_revert_commit(commit)
+        record.update(
+            status="rolled_back",
+            rollback_sha=rollback_sha,
+            rollback_reason=reason[:1000],
+            rolled_back_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        )
+        self._save(record)
+        return {
+            "status": "rolled_back",
+            "change_id": change_id,
+            "reverted_commit": commit,
+            "commit": rollback_sha,
+            "reason": reason,
+        }
 
     def rollback(self, change_id: str, safety_gate: Any) -> dict[str, Any]:
         record = self.get(change_id)
@@ -915,15 +1202,12 @@ class SelfDevelopmentStore:
             details=f"Revert commit {commit}\nOriginal request: {record['request']}",
         ):
             return {"status": "denied", "change_id": change_id}
-        self._git(
-            self.repo_root,
-            "-c", "user.name=Ultron Self-Developer",
-            "-c", "user.email=ultron-selfdev@localhost",
-            "-c", f"core.hooksPath={self._hooks_dir()}",
-            "revert", "--no-edit", commit, timeout=120,
+        rollback_sha = self._git_revert_commit(str(commit))
+        record.update(
+            status="rolled_back",
+            rollback_sha=rollback_sha,
+            rolled_back_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         )
-        rollback_sha = self._git(self.repo_root, "rev-parse", "HEAD")
-        record.update(status="rolled_back", rollback_sha=rollback_sha)
         self._save(record)
         return {"status": "rolled_back", "change_id": change_id, "commit": rollback_sha}
 

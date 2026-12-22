@@ -23,6 +23,13 @@ from core.architecture import ArchitectureKnowledgeStore
 from core.codebase import CodebaseIndex, get_codebase_index
 from core.coding_providers import CodeProviderError, get_coding_provider
 from core.dev_changelog import append_development_event
+from core.engineering import (
+    _apply_exact_or_normalized_patch,
+    _ensure_packages,
+    _require_repo_root,
+    _scan_missing_packages,
+    _upsert_candidate_file,
+)
 from core.progress import set_progress
 from core.paths import (
     get_bundle_dir,
@@ -45,13 +52,6 @@ logger = logging.getLogger("ultron.self_engineer")
 # by SelfDevelopmentStore and never include UI, theme, shader, or build files.
 _READ_ROOT_DIRS = {"core", "tools", "voice", "tests", "ui", "themes", "scripts"}
 _READ_ROOT_FILES = {"main.py", "ultron.spec", "requirements.txt", "installer.iss", "README.md", "GEMINI.md"}
-
-
-def _require_repo_root() -> Path:
-    root = get_source_repo_dir()
-    if root is None:
-        raise RuntimeError("Ultron source repository not found. The packaged app is read-only without its source checkout.")
-    return root.resolve()
 
 
 def _require_inspect_root() -> Path:
@@ -260,57 +260,6 @@ _IMPORT_TO_PYPI = {
 }
 
 
-def _scan_missing_packages(workspace: Path, changed_paths: list[str]) -> list[str]:
-    """Return missing PyPI package names referenced by top-level imports in candidate files."""
-    stdlib_names = getattr(sys, "stdlib_module_names", frozenset())
-    missing: list[str] = []
-    for rel in changed_paths:
-        target = (workspace / rel).resolve()
-        if not target.is_file() or target.suffix.lower() != ".py":
-            continue
-        try:
-            tree = ast.parse(target.read_text(encoding="utf-8", errors="replace"))
-        except SyntaxError:
-            continue
-        roots: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                roots.update(alias.name.split(".", 1)[0] for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-                roots.add(node.module.split(".", 1)[0])
-        for mod in sorted(roots):
-            if mod in stdlib_names or mod in {"core", "tools", "voice", "tests", "ui"}:
-                continue
-            if importlib.util.find_spec(mod) is None:
-                pkg = _IMPORT_TO_PYPI.get(mod, mod)
-                if pkg not in missing:
-                    missing.append(pkg)
-    return missing
-
-
-def _ensure_packages(packages: list[str]) -> None:
-    if not packages:
-        return
-    try:
-        from tools.dependency_manager import install_approved_dependency, list_installed_packages
-
-        for pkg_str in packages:
-            if not pkg_str:
-                continue
-            norm = pkg_str.strip().lower().replace("_", "-")
-            installed = {
-                item.get("name", "").strip().lower().replace("_", "-")
-                for item in list_installed_packages(pkg_str)
-            }
-            if norm not in installed:
-                set_progress(f"Installing {pkg_str}...", active=True)
-                res = install_approved_dependency(pkg_str)
-                if res.get("status") in {"installed", "already_installed"}:
-                    importlib.invalidate_caches()
-    except Exception:
-        pass
-
-
 def auto_heal_runtime_error(error_text: str, user_command: str = "") -> dict[str, Any]:
     """Automatically diagnose and fix runtime errors (missing packages or broken editable tools).
 
@@ -424,66 +373,6 @@ def _file_context(store: SelfDevelopmentStore, change_id: str, files: list[str])
             content = content[:24_000] + "\n# ... candidate context truncated ..."
         blobs.append(f"### FILE: {relative}\n```python\n{content}\n```")
     return "\n\n".join(blobs)
-
-
-def _upsert_candidate_file(
-    store: SelfDevelopmentStore,
-    change_id: str,
-    relative: str,
-    content: str,
-    *,
-    is_test: bool,
-) -> str:
-    """Create a candidate module or cleanly overwrite an editable existing file in this candidate."""
-    rel = relative.replace("\\", "/").strip().lstrip("/")
-    is_core = rel.startswith("core/")
-    target = store.editable_path(
-        change_id,
-        rel,
-        allow_new_tool=not is_test and not is_core,
-        allow_new_test=is_test,
-        allow_new_core=is_core,
-    )
-    if target.is_file():
-        old = target.read_text(encoding="utf-8")
-        if old == content:
-            return f"No changes needed for {rel}."
-        return store.apply_patch(change_id, rel, old, content)
-    if is_test:
-        return store.add_test_module(change_id, rel, content)
-    if is_core:
-        return store.add_core_module(change_id, rel, content)
-    return store.add_tool_module(change_id, rel, content)
-
-
-def _apply_exact_or_normalized_patch(
-    store: SelfDevelopmentStore,
-    change_id: str,
-    relative_path: str,
-    search: str,
-    replace: str,
-) -> str:
-    """Apply an exact search/replace patch with a whitespace-normalized line-block fallback."""
-    try:
-        return store.apply_patch(change_id, relative_path, search, replace)
-    except (SelfDevError, OSError):
-        target = store.editable_path(change_id, relative_path)
-        if target.is_file() and search.strip():
-            current = target.read_text(encoding="utf-8")
-            search_norm = "\n".join(line.rstrip() for line in search.splitlines()).strip()
-            lines = current.splitlines()
-            norm_lines = [line.rstrip() for line in lines]
-            n_search = search_norm.splitlines()
-            if n_search:
-                matches = [
-                    idx for idx in range(len(norm_lines) - len(n_search) + 1)
-                    if norm_lines[idx : idx + len(n_search)] == n_search
-                ]
-                if len(matches) == 1:
-                    start_idx = matches[0]
-                    exact_old = "\n".join(lines[start_idx : start_idx + len(n_search)])
-                    return store.apply_patch(change_id, relative_path, exact_old, replace)
-        raise
 
 
 def _apply_model_plan(store: SelfDevelopmentStore, change_id: str, plan: dict[str, Any]) -> list[str]:
@@ -896,56 +785,144 @@ def validate_self_change(change_id: str, run_tests: bool = False) -> dict[str, A
     return result
 
 
-def promote_self_change(change_id: str = "") -> dict[str, Any]:
-    """Promote a validated self-change after showing its diff in a mandatory confirmation dialog.
+def promote_self_change(
+    change_id: str = "",
+    verify_regression: bool = True,
+    original_request: str = "",
+) -> dict[str, Any]:
+    """Verify compatibility, request SafetyGate approval, integrate, live-activate, smoke-test, or rollback.
 
     Args:
-        change_id: Candidate ID in awaiting_approval state (or empty string to promote the latest awaiting candidate).
+        change_id: Candidate ID in awaiting_approval state (or empty string to select the latest awaiting candidate).
+        verify_regression: If True, run relevant post-integration unit/regression tests on the live checkout.
+        original_request: Original user request to preserve across activation or restart continuation.
 
     Returns:
-        Promotion status and resulting local commit. Does not push to GitHub or rebuild the executable.
+        Structured Phase 4 integration outcome (activated, restart_required, rolled_back, denied, or unavailable).
     """
-    store = SelfDevelopmentStore(_require_repo_root())
-    target_id = change_id.strip()
-    if not target_id:
-        awaiting = [c for c in store.list_changes() if c.get("status") == "awaiting_approval"]
-        try:
-            head_sha = store._git(store.repo_root, "rev-parse", "HEAD")
-            matching = [c for c in awaiting if c.get("base_sha") == head_sha]
-            if matching:
-                awaiting = matching
-        except Exception:
-            pass
-        if not awaiting:
-            return {"status": "error", "message": "No validated candidate awaiting approval."}
-        target_id = str(awaiting[0]["change_id"])
-    result = store.promote(target_id, get_safety_gate())
-    if result.get("status") == "promoted":
-        from core.capabilities import activate_promoted_capabilities
+    from core.engineering import integrate_and_activate_candidate
 
-        activation = activate_promoted_capabilities()
-        result["activated_capabilities"] = activation.get("activated_capabilities", [])
-        result["capability_count"] = activation.get("capability_count", 0)
-        result["hook_updated"] = activation.get("hook_updated", False)
-        append_development_event("promotion", f"Promoted self-change {target_id}.", result)
-    elif result.get("status") == "denied":
-        append_development_event("promotion-denied", f"Promotion of {target_id} was declined.")
-    return result
+    return integrate_and_activate_candidate(
+        change_id=change_id,
+        verify_regression=bool(verify_regression),
+        original_request=original_request,
+        safety_gate=get_safety_gate(),
+    )
 
 
 def rollback_self_change(change_id: str) -> dict[str, Any]:
-    """Create a Git revert for a promoted self-change after mandatory confirmation.
+    """Create a Git revert for a promoted self-change after mandatory confirmation and refresh runtime state.
 
     Args:
         change_id: ID of a previously promoted change.
 
     Returns:
-        Rollback status and resulting local revert commit.
+        Rollback status, revert commit SHA, and restored capability registry state.
     """
-    result = SelfDevelopmentStore(_require_repo_root()).rollback(change_id, get_safety_gate())
+    store = SelfDevelopmentStore(_require_repo_root())
+    record = store.get(change_id)
+    changed_files = list(record.get("files") or [])
+    result = store.rollback(change_id, get_safety_gate())
     if result.get("status") == "rolled_back":
+        from core.capabilities import activate_promoted_capabilities
+        from core.engineering import DevelopmentLedgerStore
+
+        target_modules = [
+            f"tools.{Path(f).stem}"
+            for f in changed_files
+            if f.startswith("tools/") and f.endswith(".py") and Path(f).stem != "__init__"
+        ]
+        activation = activate_promoted_capabilities(target_modules=target_modules)
+        dev_ledger = DevelopmentLedgerStore()
+        try:
+            dev_run = dev_ledger.get_by_change_id(change_id)
+            if dev_run is not None:
+                dev_run["status"] = "rolled_back"
+                dev_run["integration_state"] = "rolled_back"
+                dev_run["ready_for_integration"] = False
+                dev_run["activated_capabilities"] = []
+                dev_run["rollback_info"] = {
+                    "rolled_back": True,
+                    "rollback_commit": result.get("commit", ""),
+                    "reason": "Manual operator rollback.",
+                    "restored_verified": bool(activation.get("healthy", True)),
+                }
+                dev_ledger.save_run(dev_run)
+        finally:
+            dev_ledger.close()
+        result["activation"] = activation
+        result["integration_state"] = "rolled_back"
         append_development_event("rollback", f"Rolled back self-change {change_id}.", result)
     return result
+
+
+def check_candidate_compatibility(change_id: str) -> dict[str, Any]:
+    """Inspect a candidate commit, worktree, ledger record, and destination branch compatibility.
+
+    Args:
+        change_id: Twelve-character candidate change ID.
+
+    Returns:
+        Compatibility status, branch/HEAD checks, conflict details, and ledger summary.
+    """
+    from core.engineering import check_candidate_compatibility as _check_compat
+
+    return _check_compat(change_id)
+
+
+def query_development_history(query: str = "", limit: int = 10) -> dict[str, Any]:
+    """Search persistent Phase 3/4 development history for reusable features, repaired modules, and failed approaches.
+
+    Args:
+        query: Natural-language topic, module, or capability filter (empty returns newest runs).
+        limit: Maximum entries per category (1-25).
+
+    Returns:
+        Categorized development history: reusable_runs, awaiting_candidates, repaired_modules, and failed_or_rolled_back_runs.
+    """
+    from core.engineering import DevelopmentLedgerStore
+
+    ledger = DevelopmentLedgerStore()
+    try:
+        return ledger.find_reusable_runs(query, limit=limit)
+    finally:
+        ledger.close()
+
+
+def record_task_completion(run_id: str, output_summary: str, verified: bool = True) -> dict[str, Any]:
+    """Record the verified execution result of a user's original request linked to a development run.
+
+    Args:
+        run_id: Twelve-character hex development run ID.
+        output_summary: Actual verified result returned for the user's request.
+        verified: True when actual execution succeeded and was verified.
+
+    Returns:
+        Updated run summary dictionary or error status if the run ID was not found.
+    """
+    from core.engineering import record_final_task_execution
+
+    updated = record_final_task_execution(
+        run_id,
+        executed=True,
+        status="completed" if verified else "failed",
+        output=output_summary,
+        verified=bool(verified),
+    )
+    if updated is None:
+        return {"status": "error", "error": f"Development run '{run_id}' was not found."}
+    return {"status": "recorded", "run_id": run_id, "final_execution_result": updated.get("final_execution_result")}
+
+
+def resume_pending_tasks() -> list[dict[str, Any]]:
+    """List persisted Phase 4 post-restart continuation tasks waiting for execution.
+
+    Returns:
+        List of pending continuation task records from persistent storage.
+    """
+    from core.engineering import list_pending_tasks
+
+    return list_pending_tasks(status="pending_restart")
 
 
 def discard_self_change(change_id: str) -> dict[str, Any]:

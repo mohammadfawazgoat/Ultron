@@ -89,14 +89,18 @@ Desktop, Web Research & Windows Controls:
 - Execute Windows settings, display resolution, and audio switching directly (`set_windows_setting`, `set_display_resolution`, `select_audio_device`).
 
 Self-Development & Software Engineering Boundary (UI FROZEN):
-- Never say your code is permanently written.
-- Distinguish carefully between: (a) reusing an existing healthy capability, (b) repairing a broken implementation, (c) modifying existing core/tool source files, and (d) building a new capability or multi-file feature. Call `analyze_engineering_request(request)` first — do NOT write redundant code when a healthy capability already solves the problem!
-- When coding/modifications are needed, research missing technical facts via Phase 2 (`detect_knowledge_gaps`, `research_technology`, `get_learned_knowledge`, `get_implementation_spec`) and then call `engineer_capability(request)` (the primary Phase 3 autonomous software-engineering pipeline with `DevelopmentLedgerStore` tracking; do NOT call legacy `self_modify_feature` when `engineer_capability` applies) inside an isolated Git worktree.
-- NEVER fall back to `write_text_file`, `run_python_script`, or `run_shell_command` to write or modify Ultron's own `core/`, `tools/`, `voice/`, or `tests/` source files directly!
-- Candidate changes stay isolated until confirmation-gated `promote_self_change(change_id)` is approved by the user — NEVER claim an unpromoted or failed candidate is already a live integrated capability!
-- NEVER modify the frozen UI (QML, shaders, themes), SafetyGate controls, protected files, or bypass safety confirmations."""
+- Self-development & Phase 4 Continuous Improvement Workflow (UI FROZEN):
+  - Never say your code is permanently written.
+  - Before writing new code, inspect capabilities (`list_capabilities`) and past development runs (`query_development_history`) and call `analyze_engineering_request(request)` — reuse healthy existing capabilities or validated runs instead of duplicating code.
+  - When coding/modifications are needed, research missing technical facts via Phase 2 (`detect_knowledge_gaps`, `research_technology`, `get_learned_knowledge`, `get_implementation_spec`) and then call `engineer_capability(request)` inside an isolated Git worktree.
+  - Candidate changes stay isolated (`awaiting_approval`) until `promote_self_change(change_id, original_request=...)` receives SafetyGate approval, integrates, refreshes live imports & `CapabilityRegistry`, and passes smoke + regression verification (or automatically rolls back on failure).
+  - NEVER claim a candidate is integrated, activated, or available unless `promote_self_change` confirms `integration_state='activated'`. If `restart_required=True`, inform the user clearly what modules need a controlled restart and do NOT claim the original request completed beforehand.
+  - Once `integration_state='activated'` for the user's request, IMMEDIATELY invoke the newly activated tool in the same turn to fulfill and verify the original request, then report the actual verified result.
+  - NEVER fall back to `write_text_file`, `run_python_script`, or `run_shell_command` to write or modify Ultron's own `core/`, `tools/`, `voice/`, or `tests/` source files directly, and NEVER modify the frozen UI (QML, shaders, themes), SafetyGate controls, protected files, or bypass safety confirmations."""
 
 LAST_TOOL_LOAD_ERRORS: dict[str, str] = {}
+LAST_DUPLICATE_TOOLS: list[str] = []
+_MODULE_FILE_HASHES: dict[str, str] = {}
 
 _ANALYTICAL_PROMPT_RE = re.compile(
     r"\b(architect|architecture|module|modules|capability|capabilities|list\s+your|explain|how\s+does|"
@@ -256,12 +260,18 @@ def prefer_editable_source_checkout() -> Path | None:
     return repo_root
 
 
-def discover_tools(package_name: str = "tools", force_source_reload: bool = False) -> list[Callable[..., Any]]:
+def discover_tools(
+    package_name: str = "tools",
+    force_source_reload: bool = False,
+    target_modules: list[str] | None = None,
+) -> list[Callable[..., Any]]:
     """Dynamically discover all public typed tool functions inside the tools/ package."""
     discovered: list[Callable[..., Any]] = []
     seen_names: set[str] = set()
+    explicit_targets = {m.strip() for m in (target_modules or []) if m.strip()}
     if package_name == "tools":
         LAST_TOOL_LOAD_ERRORS.clear()
+        LAST_DUPLICATE_TOOLS.clear()
         prefer_editable_source_checkout()
         if force_source_reload:
             importlib.invalidate_caches()
@@ -287,8 +297,30 @@ def discover_tools(package_name: str = "tools", force_source_reload: bool = Fals
                     candidate_src = (external_tools / f"{short}.py").resolve()
                     mod_file = getattr(mod, "__file__", None)
                     try:
+                        if mod_file and not Path(mod_file).resolve().exists() and not candidate_src.is_file():
+                            sys.modules.pop(sub_name, None)
+                            _MODULE_FILE_HASHES.pop(sub_name, None)
+                            if hasattr(pkg, short):
+                                delattr(pkg, short)
+                            continue
                         if candidate_src.is_file() and (not mod_file or Path(mod_file).resolve() != candidate_src):
                             sys.modules.pop(sub_name, None)
+                            _MODULE_FILE_HASHES.pop(sub_name, None)
+                            continue
+                        if candidate_src.is_file():
+                            import hashlib
+                            disk_hash = hashlib.sha256(candidate_src.read_bytes()).hexdigest()
+                            prev_hash = _MODULE_FILE_HASHES.get(sub_name)
+                            if sub_name in explicit_targets or (prev_hash is not None and prev_hash != disk_hash):
+                                try:
+                                    reloaded = importlib.reload(mod)
+                                    setattr(pkg, short, reloaded)
+                                    _MODULE_FILE_HASHES[sub_name] = disk_hash
+                                except Exception as exc:
+                                    LAST_TOOL_LOAD_ERRORS[sub_name] = f"{exc.__class__.__name__}: {exc}"
+                                    logger.warning("Reload of tool module %s failed: %s", sub_name, exc)
+                                    sys.modules.pop(sub_name, None)
+                                    _MODULE_FILE_HASHES.pop(sub_name, None)
                     except OSError:
                         continue
 
@@ -299,6 +331,11 @@ def discover_tools(package_name: str = "tools", force_source_reload: bool = Fals
         try:
             module = importlib.import_module(full_name)
             setattr(pkg, module_info.name, module)
+            if package_name == "tools":
+                mod_file = getattr(module, "__file__", None)
+                if mod_file and Path(mod_file).is_file():
+                    import hashlib
+                    _MODULE_FILE_HASHES[full_name] = hashlib.sha256(Path(mod_file).read_bytes()).hexdigest()
         except Exception as exc:
             LAST_TOOL_LOAD_ERRORS[full_name] = f"{exc.__class__.__name__}: {exc}"
             logger.warning("Tool module %s failed to import: %s", full_name, exc)
@@ -312,6 +349,7 @@ def discover_tools(package_name: str = "tools", force_source_reload: bool = Fals
                 logger.warning("Skipping tool %s.%s: missing docstring", full_name, name)
                 continue
             if name in seen_names:
+                LAST_DUPLICATE_TOOLS.append(f"{full_name}.{name}")
                 logger.warning("Duplicate tool function %s.%s skipped (already registered).", full_name, name)
                 continue
             seen_names.add(name)
@@ -322,6 +360,8 @@ def discover_tools(package_name: str = "tools", force_source_reload: bool = Fals
             if rt_fn.__name__ not in seen_names:
                 seen_names.add(rt_fn.__name__)
                 discovered.append(rt_fn)
+            else:
+                LAST_DUPLICATE_TOOLS.append(f"{rt_fn.__module__}.{rt_fn.__name__}")
 
     return discovered
 
@@ -478,7 +518,7 @@ class UltronBrain:
                     logger.warning("Reload of %s deferred (%s); clearing broken import.", name, exc)
                     sys.modules.pop(name, None)
 
-        self.tools = discover_tools("tools", force_source_reload=True)
+        self.tools = discover_tools("tools", force_source_reload=True, target_modules=[Path(p).stem and f"tools.{Path(p).stem}" for p in changed])
         memory = getattr(self, "memory", None)
         records: list[dict[str, Any]] = []
         if memory is not None:
@@ -973,6 +1013,12 @@ class UltronBrain:
             pass
 
         return " | ".join(ctx_parts)
+
+    def process_pending_tasks(self) -> list[dict[str, Any]]:
+        """Resume any persisted Phase 4 post-restart continuation tasks for this brain instance."""
+        from core.engineering import resume_pending_integration_tasks
+
+        return resume_pending_integration_tasks(self, memory=self.memory)
 
     def ask(self, user_text: str) -> str:
         """Send a user prompt through the iterative Gemini orchestrator with live tool calling."""

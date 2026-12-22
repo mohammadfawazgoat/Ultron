@@ -110,6 +110,14 @@ def run_text_mode(once_query: str | None = None) -> int:
             _handle_line(once_query)
             return 0
 
+        try:
+            resumed = brain.process_pending_tasks()
+            for item in resumed:
+                if item.get("reply"):
+                    console.print(Panel(str(item["reply"]), title="Ultron (Resumed Task)", border_style="green"))
+        except Exception:
+            logger.debug("Pending task resumption skipped cleanly.", exc_info=True)
+
         while True:
             try:
                 user_input = console.input("[bold cyan]You>[/bold cyan] ")
@@ -506,6 +514,16 @@ def run_desktop_mode(auto_close_ms: int | None = None, updated_from: str = "") -
         warm_timer.daemon = True
         warm_timer.start()
         if auto_close_ms is None:
+            def _resume_on_boot() -> None:
+                try:
+                    for item in brain.process_pending_tasks():
+                        if item.get("reply"):
+                            bridge.set_reply_text(str(item["reply"]))
+                            bridge.add_log(f"Resumed pending task: {str(item['reply'])[:80]}")
+                except Exception:
+                    logger.debug("Desktop pending task resumption failed safely.", exc_info=True)
+
+            threading.Timer(1.5, _resume_on_boot).start()
             start_background_update_check(
                 on_status=bridge.set_status_async,
                 on_log=bridge.add_log,

@@ -22,6 +22,7 @@ _MUTATING_TARGET_PARAM: dict[str, tuple[str, ...]] = {
     "promote_self_change": ("change_id",),
     "rollback_self_change": ("change_id",),
     "discard_self_change": ("change_id",),
+    "record_task_completion": ("run_id",),
     "run_python_script": ("code",),
     "run_shell_command": ("command",),
     "remember_personal_fact": ("name",),

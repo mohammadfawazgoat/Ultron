@@ -416,9 +416,26 @@ def unregister_activation_hook(callback: Callable[[], list[str]]) -> None:
             _ACTIVATION_HOOKS.remove(callback)
 
 
-def activate_promoted_capabilities(memory: MemoryStore | None = None) -> dict[str, Any]:
-    """Immediately load promoted tools, sync CapabilityRegistry, and refresh active tool lists."""
-    from core.brain import LAST_TOOL_LOAD_ERRORS, discover_tools
+def activate_promoted_capabilities(
+    memory: MemoryStore | None = None,
+    *,
+    target_modules: list[str] | None = None,
+) -> dict[str, Any]:
+    """Immediately load/reload promoted tools, sync CapabilityRegistry, and refresh active tool lists."""
+    from core.brain import LAST_DUPLICATE_TOOLS, LAST_TOOL_LOAD_ERRORS, discover_tools
+
+    functions = discover_tools("tools", force_source_reload=True, target_modules=target_modules)
+    for rt_fn in get_registered_runtime_tools():
+        if rt_fn.__name__ not in {f.__name__ for f in functions}:
+            functions.append(rt_fn)
+    load_errors = dict(LAST_TOOL_LOAD_ERRORS)
+    duplicate_tools = list(LAST_DUPLICATE_TOOLS)
+    records = capabilities_from_functions(functions, memory=memory, load_errors=load_errors)
+    missing_deps = {
+        rec["id"]: list(rec["missing_dependencies"])
+        for rec in records
+        if rec.get("missing_dependencies")
+    }
 
     hook_ids: list[str] = []
     with _HOOK_LOCK:
@@ -432,17 +449,31 @@ def activate_promoted_capabilities(memory: MemoryStore | None = None) -> dict[st
         except Exception:
             continue
 
-    functions = discover_tools("tools", force_source_reload=True)
-    for rt_fn in get_registered_runtime_tools():
-        if rt_fn.__name__ not in {f.__name__ for f in functions}:
-            functions.append(rt_fn)
-    records = capabilities_from_functions(functions, memory=memory, load_errors=LAST_TOOL_LOAD_ERRORS)
-    active_ids = [str(rec.get("id", "")) for rec in records if rec.get("id")]
+    # Keep ArchitectureKnowledgeStore synchronized if editable repo or bundle index exists.
+    try:
+        from core.architecture import ArchitectureKnowledgeStore
+        from core.codebase import get_codebase_index
+
+        arch = ArchitectureKnowledgeStore(memory=memory)
+        try:
+            idx = get_codebase_index()
+            arch.sync_with_codebase(idx, capability_records=records, force=True)
+        finally:
+            arch.close()
+    except Exception:
+        pass
+
+    active_ids = [str(rec.get("id", "")) for rec in records if rec.get("status") == "active" and rec.get("id")]
+    healthy = not load_errors and not duplicate_tools and not missing_deps
     return {
         "capability_count": len(records),
         "activated_capabilities": active_ids,
+        "load_errors": load_errors,
+        "duplicate_tools": duplicate_tools,
+        "missing_dependencies": missing_deps,
         "hook_updated": bool(hooks),
         "generation": _CAPABILITY_GENERATION,
+        "healthy": healthy,
     }
 
 
