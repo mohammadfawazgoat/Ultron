@@ -1105,13 +1105,14 @@ def run_autonomous_engineering(
     verify_full_suite: bool = True,
     max_repair_rounds: int = 4,
     force_develop: bool = False,
+    safety_gate: Any | None = None,
 ) -> dict[str, Any]:
     """End-to-end Phase 3 autonomous engineering pipeline (decision -> research -> code -> test -> repair -> handoff)."""
     cleaned = " ".join((request or "").split())
     if not cleaned:
         return {"status": "error", "error": "Describe the capability, modification, or bug fix to engineer."}
 
-    gate = get_safety_gate()
+    gate = safety_gate or get_safety_gate()
     with gate.task_scope():
         return _run_autonomous_engineering_impl(
             cleaned,
@@ -1119,6 +1120,7 @@ def run_autonomous_engineering(
             verify_full_suite=verify_full_suite,
             max_repair_rounds=max_repair_rounds,
             force_develop=force_develop,
+            safety_gate=gate,
         )
 
 
@@ -1129,6 +1131,7 @@ def _run_autonomous_engineering_impl(
     verify_full_suite: bool = True,
     max_repair_rounds: int = 4,
     force_develop: bool = False,
+    safety_gate: Any | None = None,
 ) -> dict[str, Any]:
     set_progress("Evaluating capability & architecture gaps...", active=True)
     analysis = analyze_engineering_request(request)
@@ -1194,7 +1197,7 @@ def _run_autonomous_engineering_impl(
         }
         dev_ledger.save_run(dev_run)
 
-        gate = get_safety_gate()
+        gate = safety_gate or get_safety_gate()
         workspace = Path(record["workspace"]).resolve()
         wt_tools = build_engineering_toolchain(store, change_id, gate, dev_ledger, dev_run)
 

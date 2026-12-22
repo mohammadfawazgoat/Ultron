@@ -111,3 +111,63 @@ def finish_task_plan(run_id: str, success: bool, summary: str) -> dict[str, Any]
         return {"error": str(exc)}
     finally:
         store.close()
+
+
+def evaluate_request_strategy(request: str) -> dict[str, Any]:
+    """Evaluate a request across live capabilities, stored knowledge, dev history, and task runs.
+
+    Args:
+        request: Natural-language user request or goal to classify.
+
+    Returns:
+        Unified Phase 5 decision dictionary containing primary_mode, rationale,
+        matched capabilities, reusable knowledge/runs, and ordered subtasks.
+    """
+    from core.autonomy import evaluate_unified_request
+
+    return evaluate_unified_request(request, allow_llm_planning=False)
+
+
+def execute_autonomous_goal(goal: str, allow_llm_planning: bool = True) -> dict[str, Any]:
+    """Plan and run an autonomous multi-step Phase 5 workflow cleanly within bounded limits.
+
+    Args:
+        goal: Complete natural-language goal for Ultron to accomplish.
+        allow_llm_planning: Whether to allow Gemini semantic task decomposition.
+
+    Returns:
+        Execution result including run_id, final status, artifacts, and reply summary.
+    """
+    from core.autonomy import AutonomousOrchestrator
+    from core.brain import UltronBrain
+    from core.memory import MemoryStore
+
+    mem = MemoryStore()
+    try:
+        brain = UltronBrain(memory=mem)
+        orchestrator = AutonomousOrchestrator(brain, memory=mem)
+        return orchestrator.run_goal(goal, allow_llm_planning=allow_llm_planning)
+    finally:
+        mem.close()
+
+
+def resume_autonomous_task(run_id: str) -> dict[str, Any]:
+    """Resume a persisted, paused, interrupted, or awaiting-approval autonomous task run.
+
+    Args:
+        run_id: Task run identifier previously persisted in TaskRunStore.
+
+    Returns:
+        Resumed execution result and final task plan status.
+    """
+    from core.autonomy import AutonomousOrchestrator
+    from core.brain import UltronBrain
+    from core.memory import MemoryStore
+
+    mem = MemoryStore()
+    try:
+        brain = UltronBrain(memory=mem)
+        orchestrator = AutonomousOrchestrator(brain, memory=mem)
+        return orchestrator.resume_task(run_id)
+    finally:
+        mem.close()

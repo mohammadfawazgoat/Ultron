@@ -284,6 +284,82 @@ class TurnExecutionLedger:
         with self._lock:
             return [e.to_envelope() for e in self.entries]
 
+    def export_state(self) -> dict[str, Any]:
+        """Serialize full resumable ledger state for cross-interruption / restart persistence."""
+        with self._lock:
+            return {
+                "max_steps": self.max_steps,
+                "pass_index": self.pass_index,
+                "steps_used": self.steps_used,
+                "prior_pass_end": self._prior_pass_end,
+                "total_failures_by_call": dict(self._total_failures_by_call),
+                "pass_failures_by_call": dict(self._pass_failures_by_call),
+                "entries": [
+                    {
+                        "call_id": e.call_id,
+                        "pass_index": e.pass_index,
+                        "step": e.step,
+                        "tool": e.tool,
+                        "module": e.module,
+                        "args": e.args,
+                        "call_key": e.call_key,
+                        "target_key": e.target_key,
+                        "status": e.status,
+                        "output": e.output,
+                        "error": e.error,
+                        "duration_ms": e.duration_ms,
+                        "context": dict(e.context),
+                    }
+                    for e in self.entries
+                ],
+            }
+
+    @classmethod
+    def from_state(cls, state: dict[str, Any], *, max_steps_default: int = 24) -> "TurnExecutionLedger":
+        """Rehydrate a persisted ledger snapshot so interrupted tasks resume without repeating mutations."""
+        max_steps = max(1, int(state.get("max_steps") or max_steps_default))
+        ledger = cls(max_steps=max_steps)
+        ledger.pass_index = max(1, int(state.get("pass_index") or 1))
+        ledger.steps_used = max(0, int(state.get("steps_used") or 0))
+        ledger._total_failures_by_call = {
+            str(k): int(v) for k, v in (state.get("total_failures_by_call") or {}).items()
+        }
+        ledger._pass_failures_by_call = {
+            str(k): int(v) for k, v in (state.get("pass_failures_by_call") or {}).items()
+        }
+        for raw in state.get("entries") or []:
+            if not isinstance(raw, dict):
+                continue
+            status = str(raw.get("status") or "error")
+            error = str(raw.get("error") or "")
+            ctx = dict(raw.get("context") or {})
+            if status == "in_flight":
+                status = "uncertain"
+                error = error or "Invocation interrupted before completion; state uncertain."
+                ctx["interrupted"] = True
+            ledger.entries.append(
+                LedgerEntry(
+                    call_id=int(raw.get("call_id") or (len(ledger.entries) + 1)),
+                    pass_index=int(raw.get("pass_index") or 1),
+                    step=int(raw.get("step") or 1),
+                    tool=str(raw.get("tool") or ""),
+                    module=str(raw.get("module") or "unknown"),
+                    args=dict(raw.get("args") or {}),
+                    call_key=str(raw.get("call_key") or ""),
+                    target_key=raw.get("target_key"),
+                    status=status,
+                    output=raw.get("output"),
+                    error=error,
+                    duration_ms=int(raw.get("duration_ms") or 0),
+                    context=ctx,
+                )
+            )
+        # Treat all restored entries as prior-pass results so fallback preflight_lookup reuses completed calls.
+        ledger.pass_index += 1
+        ledger._prior_pass_end = len(ledger.entries)
+        ledger._pass_failures_by_call.clear()
+        return ledger
+
     def build_resume_prompt(self, original_outbound_prompt: str) -> str:
         """Format completed, failed, and uncertain ledger entries so a fallback model resumes cleanly."""
         with self._lock:

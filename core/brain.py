@@ -96,6 +96,11 @@ Self-Development & Software Engineering Boundary (UI FROZEN):
   - Candidate changes stay isolated (`awaiting_approval`) until `promote_self_change(change_id, original_request=...)` receives SafetyGate approval, integrates, refreshes live imports & `CapabilityRegistry`, and passes smoke + regression verification (or automatically rolls back on failure).
   - NEVER claim a candidate is integrated, activated, or available unless `promote_self_change` confirms `integration_state='activated'`. If `restart_required=True`, inform the user clearly what modules need a controlled restart and do NOT claim the original request completed beforehand.
   - Once `integration_state='activated'` for the user's request, IMMEDIATELY invoke the newly activated tool in the same turn to fulfill and verify the original request, then report the actual verified result.
+- Unified Autonomous Intelligence (Phase 5):
+  - Evaluate whether the request needs direct tool execution, multi-tool orchestration, reusing fresh technical knowledge, researching primary documentation, repairing a broken module, modifying existing source code, engineering a new capability, or resuming an interrupted/post-restart task.
+  - Before coding or researching, check `MatchedTools`, `StoredTech`, `ReusableRuns`, and `evaluate_request_strategy`. Reuse healthy tools or fresh verified knowledge when already present.
+  - Distinguish unverified attempts from verified completion: never record or claim a task as learned/completed until its execution output or post-integration test is actually verified.
+  - On interruption/fallback, continue cleanly from the persisted execution ledger without repeating already completed mutating operations.
   - NEVER fall back to `write_text_file`, `run_python_script`, or `run_shell_command` to write or modify Ultron's own `core/`, `tools/`, `voice/`, or `tests/` source files directly, and NEVER modify the frozen UI (QML, shaders, themes), SafetyGate controls, protected files, or bypass safety confirmations."""
 
 LAST_TOOL_LOAD_ERRORS: dict[str, str] = {}
@@ -855,10 +860,20 @@ class UltronBrain:
             prior_failures = failed_call_counts.get(call_key, 0)
             failed_call_counts[call_key] = prior_failures + 1
             ctx["failure_count_for_call"] = failed_call_counts[call_key]
-            ctx["recovery_guidance"] = (
-                "Inspect this error. If another tool or adjusted arguments can satisfy the goal, adapt cleanly "
-                "instead of repeating the exact same failing call."
-            )
+            try:
+                from core.autonomy import classify_tool_error
+
+                classified = classify_tool_error(name, safe_args, error_msg, normalized_output)
+                ctx["error_category"] = classified["category"]
+                ctx["recovery_strategy"] = classified["recovery_strategy"]
+                if classified.get("alternative_hint"):
+                    ctx["alternative_hint"] = classified["alternative_hint"]
+                ctx["recovery_guidance"] = f"{classified['category']}: {classified['recovery_strategy']}"
+            except Exception:
+                ctx["recovery_guidance"] = (
+                    "Inspect this error. If another tool or adjusted arguments can satisfy the goal, adapt cleanly "
+                    "instead of repeating the exact same failing call."
+                )
             arch_store = getattr(self, "_arch_store", None)
             if arch_store is not None:
                 try:
@@ -895,6 +910,7 @@ class UltronBrain:
         text: str,
         raw_prompt: str | None = None,
         ledger: TurnExecutionLedger | None = None,
+        on_step_checkpoint: Callable[[TurnExecutionLedger], None] | None = None,
     ) -> str:
         assert self._chat is not None
         active_ledger = ledger if ledger is not None else TurnExecutionLedger(MAX_ORCHESTRATION_STEPS)
@@ -941,6 +957,13 @@ class UltronBrain:
                         part_kwargs["id"] = call_id
                     response_parts.append(types.Part.from_function_response(**part_kwargs))
 
+                # Checkpoint resumable execution ledger before dispatching next model step
+                if on_step_checkpoint is not None:
+                    try:
+                        on_step_checkpoint(active_ledger)
+                    except Exception:
+                        pass
+
                 # Reload tools & update chat_config mid-turn so newly promoted or runtime-registered
                 # tools become callable on the very next model step of the SAME user request.
                 self._refresh_tool_registry_if_changed(rebuild_chat=False)
@@ -986,6 +1009,19 @@ class UltronBrain:
         arch_store = getattr(self, "_arch_store", None)
         if arch_store is not None and _ANALYTICAL_PROMPT_RE.search(cleaned_prompt):
             try:
+                from core.autonomy import evaluate_unified_request
+
+                decision = evaluate_unified_request(cleaned_prompt, memory=self.memory, allow_llm_planning=False)
+                ctx_parts.append(f"UnifiedMode={decision.get('primary_mode')}")
+                if decision.get("matched_capabilities"):
+                    ctx_parts.append(f"MatchedTools={decision['matched_capabilities'][:4]}")
+                if decision.get("broken_modules"):
+                    ctx_parts.append(f"BrokenMods={decision['broken_modules'][:3]}")
+                if decision.get("reusable_dev_runs"):
+                    ctx_parts.append(f"ReusableRuns={decision['reusable_dev_runs'][:2]}")
+            except Exception:
+                pass
+            try:
                 hits = arch_store.retrieve_relevant(cleaned_prompt, limit=3)
                 if hits:
                     hit_str = "; ".join(f"{h['key']}({h['category']})" for h in hits)
@@ -1020,7 +1056,51 @@ class UltronBrain:
 
         return resume_pending_integration_tasks(self, memory=self.memory)
 
-    def ask(self, user_text: str) -> str:
+    def run_autonomous_task(
+        self,
+        goal: str,
+        *,
+        safety_gate: Any = None,
+        max_steps: int = 24,
+        max_retries: int = 2,
+        timeout_seconds: int = 300,
+        allow_llm_planning: bool = True,
+        stop_after_step_index: int | None = None,
+    ) -> dict[str, Any]:
+        """Execute a complete Phase 5 autonomous goal with unified planning, engineering, and recovery."""
+        from core.autonomy import AutonomousOrchestrator
+
+        orchestrator = AutonomousOrchestrator(self, memory=self.memory)
+        return orchestrator.run_goal(
+            goal,
+            safety_gate=safety_gate,
+            max_steps=max_steps,
+            max_retries=max_retries,
+            timeout_seconds=timeout_seconds,
+            allow_llm_planning=allow_llm_planning,
+            stop_after_step_index=stop_after_step_index,
+        )
+
+    def resume_autonomous_task(
+        self,
+        run_id: str,
+        *,
+        safety_gate: Any = None,
+        timeout_seconds: int = 300,
+    ) -> dict[str, Any]:
+        """Resume a persisted Phase 5 task run from its checkpointed step and turn ledger."""
+        from core.autonomy import AutonomousOrchestrator
+
+        orchestrator = AutonomousOrchestrator(self, memory=self.memory)
+        return orchestrator.resume_task(run_id, safety_gate=safety_gate, timeout_seconds=timeout_seconds)
+
+    def ask(
+        self,
+        user_text: str,
+        *,
+        ledger: TurnExecutionLedger | None = None,
+        on_step_checkpoint: Callable[[TurnExecutionLedger], None] | None = None,
+    ) -> str:
         """Send a user prompt through the iterative Gemini orchestrator with live tool calling."""
         cleaned = user_text.strip()
         if not cleaned:
@@ -1079,13 +1159,23 @@ class UltronBrain:
 
             reply = ""
             last_error: Exception | None = None
-            ledger = TurnExecutionLedger(max_steps=MAX_ORCHESTRATION_STEPS)
+            active_ledger = ledger if ledger is not None else TurnExecutionLedger(max_steps=MAX_ORCHESTRATION_STEPS)
             self.last_execution_trace = []
             runtime_ctx = self._build_runtime_context(cleaned)
             outbound_prompt = f"{cleaned}\n[RUNTIME STATE | {runtime_ctx}]" if runtime_ctx else cleaned
+            initial_prompt = (
+                active_ledger.build_resume_prompt(outbound_prompt)
+                if active_ledger.has_prior_activity
+                else outbound_prompt
+            )
 
             try:
-                reply = self._send_once(outbound_prompt, raw_prompt=cleaned, ledger=ledger)
+                reply = self._send_once(
+                    initial_prompt,
+                    raw_prompt=cleaned,
+                    ledger=active_ledger,
+                    on_step_checkpoint=on_step_checkpoint,
+                )
             except Exception as exc:
                 last_error = exc
                 err_str = str(exc)
@@ -1107,7 +1197,7 @@ class UltronBrain:
                     for alt_idx, alt_model in enumerate(retry_models):
                         if alt_model in exhausted_daily:
                             continue
-                        if ledger.remaining_rounds() <= 0:
+                        if active_ledger.remaining_rounds() <= 0:
                             logger.warning(
                                 "Reached %d-step turn ceiling before fallback model %s",
                                 MAX_ORCHESTRATION_STEPS,
@@ -1125,16 +1215,17 @@ class UltronBrain:
                             self.model_name = alt_model
                             self.refresh_client()
                             time.sleep(1.2 if alt_idx < len(FALLBACK_MODELS) else 2.2)
-                            ledger.begin_fallback_pass()
+                            active_ledger.begin_fallback_pass()
                             retry_prompt = (
-                                ledger.build_resume_prompt(outbound_prompt)
-                                if ledger.has_prior_activity
+                                active_ledger.build_resume_prompt(outbound_prompt)
+                                if active_ledger.has_prior_activity
                                 else outbound_prompt
                             )
                             reply = self._send_once(
                                 retry_prompt,
                                 raw_prompt=cleaned,
-                                ledger=ledger,
+                                ledger=active_ledger,
+                                on_step_checkpoint=on_step_checkpoint,
                             )
                             try:
                                 settings = load_settings()
@@ -1152,7 +1243,7 @@ class UltronBrain:
                                 exhausted_daily.add(alt_model)
                             continue
 
-            self.last_execution_trace = ledger.snapshot_trace()
+            self.last_execution_trace = active_ledger.snapshot_trace()
 
             if not reply:
                 if last_error is not None and self._is_quota_error(last_error):

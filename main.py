@@ -115,6 +115,14 @@ def run_text_mode(once_query: str | None = None) -> int:
             for item in resumed:
                 if item.get("reply"):
                     console.print(Panel(str(item["reply"]), title="Ultron (Resumed Task)", border_style="green"))
+            from core.task_runs import TaskRunStore
+
+            ts = TaskRunStore(memory=memory)
+            for run in ts.list_active(limit=3):
+                if run.get("status") in {"interrupted", "paused", "awaiting_approval"}:
+                    console.print(
+                        f"[yellow]Resumable task available:[/yellow] {run['run_id']} ({run['status']}) — {run['goal'][:80]}"
+                    )
         except Exception:
             logger.debug("Pending task resumption skipped cleanly.", exc_info=True)
 
@@ -520,6 +528,14 @@ def run_desktop_mode(auto_close_ms: int | None = None, updated_from: str = "") -
                         if item.get("reply"):
                             bridge.set_reply_text(str(item["reply"]))
                             bridge.add_log(f"Resumed pending task: {str(item['reply'])[:80]}")
+                    from core.task_runs import TaskRunStore
+
+                    ts = TaskRunStore(memory=memory)
+                    for run in ts.list_active(limit=3):
+                        if run.get("status") in {"interrupted", "paused", "awaiting_approval"}:
+                            bridge.add_log(
+                                f"Resumable task: {run['run_id']} ({run['status']}) - {run['goal'][:60]}"
+                            )
                 except Exception:
                     logger.debug("Desktop pending task resumption failed safely.", exc_info=True)
 

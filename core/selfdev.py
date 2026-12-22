@@ -13,6 +13,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -726,15 +727,29 @@ class SelfDevelopmentStore:
         if interpreter is None:
             errors.append("A project Python interpreter was not found; compile validation cannot run.")
         else:
-            proc = subprocess.run(
-                [str(interpreter), "-m", "compileall", "-q", "core", "tools", "voice", "tests", "main.py"],
-                cwd=str(workspace),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=120,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            with tempfile.TemporaryDirectory() as pycache_tmp:
+                proc = subprocess.run(
+                    [
+                        str(interpreter),
+                        "-X",
+                        f"pycache_prefix={pycache_tmp}",
+                        "-m",
+                        "compileall",
+                        "-f",
+                        "-q",
+                        "core",
+                        "tools",
+                        "voice",
+                        "tests",
+                        "main.py",
+                    ],
+                    cwd=str(workspace),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
             if proc.returncode:
                 errors.append((proc.stderr or proc.stdout).strip()[-3000:] or "compileall failed")
 

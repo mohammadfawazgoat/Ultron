@@ -510,7 +510,7 @@ def get_live_capabilities(
         except Exception:
             pass
 
-    if live_hook is None and refresh:
+    if refresh:
         functions = discover_tools("tools", force_source_reload=True)
         for rt_fn in get_registered_runtime_tools():
             if rt_fn.__name__ not in {f.__name__ for f in functions}:

@@ -10,7 +10,7 @@ from typing import Any
 from core.memory import MemoryStore
 
 _PREFIX = "task_run:"
-_VALID_STEP_STATES = {"pending", "in_progress", "completed", "blocked", "failed"}
+_VALID_STEP_STATES = {"pending", "in_progress", "completed", "blocked", "failed", "awaiting_approval"}
 
 
 def _now() -> str:
@@ -24,7 +24,13 @@ class TaskRunStore:
         self._owns_memory = memory is None
         self.memory = memory or MemoryStore(db_path=db_path)
 
-    def create(self, goal: str, steps: list[str]) -> dict[str, Any]:
+    def create(
+        self,
+        goal: str,
+        steps: list[str],
+        *,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         cleaned_goal = goal.strip()
         cleaned_steps = [step.strip() for step in steps if step.strip()]
         if not cleaned_goal:
@@ -44,6 +50,7 @@ class TaskRunStore:
             "created_at": timestamp,
             "updated_at": timestamp,
             "summary": "",
+            "metadata": dict(metadata or {}),
             "steps": [
                 {"index": i, "description": text, "status": "pending", "result": ""}
                 for i, text in enumerate(cleaned_steps, 1)
@@ -59,13 +66,30 @@ class TaskRunStore:
         run = self.memory.get_preference(_PREFIX + normalized)
         return run if isinstance(run, dict) else None
 
+    def checkpoint(self, run_id: str, *, status: str | None = None, summary: str | None = None, metadata_updates: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Persist resumable metadata, ledger snapshots, and task state after intermediate progress."""
+        run = self.get(run_id)
+        if run is None:
+            raise ValueError("Task plan not found.")
+        if status:
+            run["status"] = status
+        if summary is not None:
+            run["summary"] = summary.strip()[:2000]
+        if metadata_updates:
+            meta = dict(run.get("metadata") or {})
+            meta.update(metadata_updates)
+            run["metadata"] = meta
+        run["updated_at"] = _now()
+        self.memory.set_preference(_PREFIX + run["run_id"], run)
+        return run
+
     def list_active(self, limit: int = 20) -> list[dict[str, Any]]:
         items = self.memory.get_all_preferences()
         runs = [
             value for key, value in items.items()
             if key.startswith(_PREFIX)
             and isinstance(value, dict)
-            and value.get("status") in {"planned", "in_progress", "paused"}
+            and value.get("status") in {"planned", "in_progress", "paused", "interrupted", "awaiting_approval"}
         ]
         runs.sort(key=lambda item: str(item.get("updated_at", "")), reverse=True)
         return runs[: max(1, min(50, int(limit)))]
@@ -88,6 +112,8 @@ class TaskRunStore:
         states = [item["status"] for item in run["steps"]]
         if all(item == "completed" for item in states):
             run["status"] = "completed"
+        elif any(item == "awaiting_approval" for item in states):
+            run["status"] = "awaiting_approval"
         elif any(item in {"blocked", "failed"} for item in states):
             run["status"] = "paused"
         elif any(item in {"in_progress", "completed"} for item in states):
