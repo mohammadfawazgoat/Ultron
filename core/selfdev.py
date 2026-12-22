@@ -783,9 +783,9 @@ class SelfDevelopmentStore:
         if cleaned_target:
             if not re.fullmatch(r"[A-Za-z0-9_./-]+", cleaned_target) or ".." in Path(cleaned_target).parts:
                 return {"status": "error", "message": "Invalid test_target path."}
-            cmd = [str(interpreter), "-m", "unittest", cleaned_target, "-v"]
+            cmd = [str(interpreter), "-B", "-m", "unittest", cleaned_target, "-v"]
         else:
-            cmd = [str(interpreter), "-m", "unittest", "discover", "-s", "tests", "-v"]
+            cmd = [str(interpreter), "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
         proc = subprocess.run(
             cmd,
             cwd=str(workspace), stdin=subprocess.DEVNULL, capture_output=True, text=True,

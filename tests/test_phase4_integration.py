@@ -356,9 +356,9 @@ class Phase4IntegrationTests(unittest.TestCase):
                     eng["change_id"],
                     smoke_callback=lambda _recs, _fns: {"ok": False, "error": "Injected post-integration smoke failure"},
                 )
-                self.assertEqual(rb["status"], "rolled_back")
-                self.assertEqual(rb["integration_state"], "rolled_back")
-                self.assertTrue(rb["restored_verified"])
+                self.assertEqual(rb["status"], "rolled_back", rb)
+                self.assertEqual(rb["integration_state"], "rolled_back", rb)
+                self.assertTrue(rb["restored_verified"], f"restored_verified False; rb={rb}")
                 self.assertNotEqual(rb["reverted_commit"], head_before)
                 self.assertTrue(rb["rollback_commit"])
 

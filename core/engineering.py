@@ -1638,10 +1638,10 @@ def _run_live_tests_for_files(
 
     test_files = sorted(tests_dir.glob("test_*.py"))
     if verify_full_suite or (verify_regression and len(test_files) <= 8):
-        cmd = [str(interpreter), "-m", "unittest", "discover", "-s", "tests", "-v"]
+        cmd = [str(interpreter), "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
         target_label = ["discover"]
     elif targets:
-        cmd = [str(interpreter), "-m", "unittest", *targets, "-v"]
+        cmd = [str(interpreter), "-B", "-m", "unittest", *targets, "-v"]
         target_label = targets
     else:
         return {"status": "no_matching_tests", "passed_count": 0, "failed_count": 0, "targets": [], "output": ""}
