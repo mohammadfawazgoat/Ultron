@@ -43,9 +43,10 @@ _PENDING_TASK_PREFIX = "pending_task:"
 
 VALID_INTEGRATION_STATES = frozenset(
     {
-        "candidate_validated",
+        "planning",
+        "validated",
         "awaiting_approval",
-        "promotion_approved",
+        "approved",
         "promotion_denied",
         "integrated",
         "activated",
@@ -55,6 +56,22 @@ VALID_INTEGRATION_STATES = frozenset(
         "integration_unavailable",
     }
 )
+
+
+def _transition_run_state(
+    dev_ledger: DevelopmentLedgerStore,
+    dev_run: dict[str, Any],
+    integration_state: str,
+    *,
+    status: str | None = None,
+) -> None:
+    """Persist a validated Phase 4 lifecycle state transition into the development ledger."""
+    dev_run["integration_state"] = integration_state
+    if status is not None:
+        dev_run["status"] = status
+    history = dev_run.setdefault("state_history", [])
+    history.append({"state": integration_state, "at": _utc_now()})
+    dev_ledger.save_run(dev_run)
 _BUG_RE = re.compile(r"\b(fix|repair|debug|broken|failing|bug|error|crash|traceback|heal)\b", re.IGNORECASE)
 _MODIFY_RE = re.compile(
     r"\b(inspect|improve|enhance|upgrade|modify|rewrite|refactor|update|extend|optimize)\b",
@@ -117,6 +134,7 @@ class DevelopmentLedgerStore:
             "strategy": strategy,
             "status": "planning",
             "integration_state": "planning",
+            "state_history": [{"state": "planning", "at": now}],
             "approval_state": "pending",
             "created_at": now,
             "updated_at": now,
@@ -1406,6 +1424,9 @@ def _run_autonomous_engineering_impl(
         dev_run["approval_state"] = "pending"
         dev_run["ready_for_integration"] = True
         dev_run["candidate_checkpoint"]["commit_sha"] = commit_sha
+        hist = dev_run.setdefault("state_history", [])
+        hist.append({"state": "validated", "at": _utc_now()})
+        hist.append({"state": "awaiting_approval", "at": _utc_now()})
         dev_run["next_phase_handoff"] = {
             "change_id": change_id,
             "run_id": dev_run["run_id"],
@@ -1909,8 +1930,7 @@ def integrate_and_activate_candidate(
 
         if prom.get("status") == "denied":
             dev_run["approval_state"] = "denied"
-            dev_run["integration_state"] = "promotion_denied"
-            dev_ledger.save_run(dev_run)
+            _transition_run_state(dev_ledger, dev_run, "promotion_denied")
             append_development_event("promotion-denied", f"Promotion of {target_id} was declined.")
             return {
                 "status": "denied",
@@ -1925,9 +1945,9 @@ def integrate_and_activate_candidate(
         promoted_sha = str(prom.get("commit") or "")
         changed_files = list(prom.get("files") or record.get("files") or [])
         dev_run["approval_state"] = "approved"
-        dev_run["integration_state"] = "integrated"
+        _transition_run_state(dev_ledger, dev_run, "approved")
         dev_run["integration_commit"] = promoted_sha
-        dev_ledger.save_run(dev_run)
+        _transition_run_state(dev_ledger, dev_run, "integrated")
 
         from core.capabilities import activate_promoted_capabilities
 
@@ -1971,17 +1991,14 @@ def integrate_and_activate_candidate(
 
         if failed_reasons:
             failure_reason = " | ".join(failed_reasons)[:900]
-            dev_run["integration_state"] = "activation_failed"
             dev_run["errors_encountered"].append(f"activation_failed:{failure_reason}")
-            dev_ledger.save_run(dev_run)
+            _transition_run_state(dev_ledger, dev_run, "activation_failed", status="activation_failed")
 
             rb = store.revert_failed_integration(target_id, promoted_sha=promoted_sha, reason=failure_reason)
             restored_activation = activate_promoted_capabilities(memory=dev_ledger.memory, target_modules=target_modules)
             restored_tests = _run_live_tests_for_files(root, changed_files, verify_regression=False)
             restored_verified = bool(restored_activation.get("healthy", True)) and restored_tests.get("status") != "failed"
 
-            dev_run["status"] = "rolled_back"
-            dev_run["integration_state"] = "rolled_back"
             dev_run["ready_for_integration"] = False
             dev_run["activated_capabilities"] = []
             dev_run["rollback_info"] = {
@@ -1992,7 +2009,7 @@ def integrate_and_activate_candidate(
                 "restored_verified": restored_verified,
                 "rolled_back_at": _utc_now(),
             }
-            dev_ledger.save_run(dev_run)
+            _transition_run_state(dev_ledger, dev_run, "rolled_back", status="rolled_back")
 
             arch = ArchitectureKnowledgeStore(memory=dev_ledger.memory)
             try:
@@ -2047,13 +2064,11 @@ def integrate_and_activate_candidate(
                 expected_capabilities=activated_ids,
                 reason=restart_msg,
             )
-            dev_run["status"] = "restart_required"
-            dev_run["integration_state"] = "restart_required"
             dev_run["restart_required"] = True
             dev_run["restart_reason"] = restart_msg
             dev_run["pending_task_id"] = pending["task_id"]
             dev_run["activated_capabilities"] = activated_ids
-            dev_ledger.save_run(dev_run)
+            _transition_run_state(dev_ledger, dev_run, "restart_required", status="restart_required")
             append_development_event(
                 "promotion-restart-required",
                 f"Integrated self-change {target_id}; restart required for {', '.join(restart_triggers)}.",
@@ -2078,11 +2093,9 @@ def integrate_and_activate_candidate(
                 "post_integration_test_results": post_tests,
             }
 
-        dev_run["status"] = "activated"
-        dev_run["integration_state"] = "activated"
         dev_run["restart_required"] = False
         dev_run["activated_capabilities"] = activated_ids
-        dev_ledger.save_run(dev_run)
+        _transition_run_state(dev_ledger, dev_run, "activated", status="activated")
 
         arch = ArchitectureKnowledgeStore(memory=dev_ledger.memory)
         try:

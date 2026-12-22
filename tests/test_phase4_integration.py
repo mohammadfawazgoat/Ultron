@@ -388,31 +388,20 @@ class Phase4IntegrationTests(unittest.TestCase):
                 self.assertTrue(err_hits)
 
             # Subtest 2: import/registration failure (broken module runtime raise on import) auto-rolls back & cleans registry
-            def _script_broken_import(tmap, _prompt: str) -> str:
-                tmap["wt_write_module"](
-                    "tools/broken_import_cap.py",
-                    '"""Module that fails when imported during live activation."""\n\n'
-                    'from __future__ import annotations\n\n'
-                    'import nonexistent_dependency_xyz_999\n\n\n'
-                    'def broken_probe() -> str:\n'
-                    '    """Never reaches execution."""\n'
-                    '    return "bad"\n',
-                )
-                return "Created broken module."
-
-            # Stage and validate statically (syntax OK), commit cleanly, then promote with failing live import
+            # Stage and validate statically (using an allowed tools.* package name whose symbol does not exist at runtime),
+            # commit cleanly, then promote with failing live import -> must trigger transactional rollback
             with mock.patch("core.engineering.get_safety_gate", return_value=gate):
                 store2 = SelfDevelopmentStore(env.repo)
                 rec2 = store2.create("Add broken import test module")
                 store2.add_tool_module(
                     rec2["change_id"],
                     "tools/broken_import_cap.py",
-                    '"""Broken at import time via nonexistent package."""\n\n'
+                    '"""Passes AST allowlist statically but fails on runtime import."""\n\n'
                     'from __future__ import annotations\n\n'
-                    'import nonexistent_dependency_xyz_999\n\n\n'
+                    'from tools import missing_subhelper_xyz_999\n\n\n'
                     'def broken_probe() -> str:\n'
                     '    """Never reaches execution."""\n'
-                    '    return "bad"\n',
+                    '    return str(missing_subhelper_xyz_999)\n',
                 )
                 val2 = store2.validate(rec2["change_id"], python_exe=Path(sys.executable))
                 self.assertFalse(val2["errors"])
@@ -546,7 +535,11 @@ class Phase4IntegrationTests(unittest.TestCase):
 
     def test_f_original_request_continuation_executes_newly_integrated_tool_in_same_turn(self) -> None:
         """Test F: ULTRON engineers missing capability -> promotes/activates -> executes original request in same turn."""
-        from tools.self_engineer import engineer_capability, promote_self_change, record_task_completion
+        import tools.self_engineer as self_eng_mod
+
+        engineer_capability = self_eng_mod.engineer_capability
+        promote_self_change = self_eng_mod.promote_self_change
+        record_task_completion = self_eng_mod.record_task_completion
 
         with _DisposableRepoHarness() as env:
             def _cagr_script(tmap, _prompt: str) -> str:
@@ -656,6 +649,7 @@ class Phase4IntegrationTests(unittest.TestCase):
                 with (
                     mock.patch("core.engineering.get_coding_provider", return_value=_ScriptedWorktreeProvider(_cagr_script)),
                     mock.patch("core.engineering.get_safety_gate", return_value=gate),
+                    mock.patch.object(self_eng_mod, "get_safety_gate", return_value=gate),
                     mock.patch("core.selfdev._repo_python", return_value=Path(sys.executable)),
                     mock.patch("core.brain.genai.Client") as mock_client_cls,
                 ):
@@ -672,6 +666,9 @@ class Phase4IntegrationTests(unittest.TestCase):
                     ledger = DevelopmentLedgerStore(memory=mem)
                     run = ledger.get_run(captured_change_id["rid"])
                     self.assertEqual(run["integration_state"], "activated")
+                    states = [entry["state"] for entry in run.get("state_history") or []]
+                    for required_state in ("validated", "awaiting_approval", "approved", "integrated", "activated"):
+                        self.assertIn(required_state, states)
                     self.assertEqual(run["final_execution_result"]["verified"], True)
                     self.assertIn("CAGR=10.0%", run["final_execution_result"]["output"])
 
